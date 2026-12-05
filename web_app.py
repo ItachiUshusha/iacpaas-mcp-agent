@@ -129,6 +129,10 @@ def create_app(args, env, key, model_factory=None, connector=connection):
                 raise ValueError
             sid = data.get("session", "")
             question = data.get("question", "")
+            action = data.get("action")
+            if action in ("compact", "verify"):
+                # These act on a stored dialog and carry no question of their own.
+                question = question or action
             if not isinstance(sid, str) or not isinstance(question, str) or not 1 <= len(question.strip()) <= 8000:
                 raise ValueError
             if len(sid) > 64:
@@ -158,6 +162,23 @@ def create_app(args, env, key, model_factory=None, connector=connection):
                 lines = [f"- {row['title']} (`{row['path']}`)" for row in items]
                 answer = "Ресурсы о материалах в настроенном каталоге\n\n" + "\n".join(lines) if lines else "В каталоге нет совпадений по слову «материал»."
                 return JSONResponse({"answer": answer, "events": [event]}, headers={"Cache-Control": "no-store"})
+            if data.get("action") in ("compact", "verify"):
+                if not sid:
+                    return JSONResponse({"error": "Сначала задайте вопрос: проверять и сжимать пока нечего."},
+                                        status_code=409)
+                agent = chats.get(sid)
+                if agent is None:
+                    return JSONResponse({"error": "Диалог завершён. Нажмите «Новый диалог»."}, status_code=404)
+                if data["action"] == "compact":
+                    result = agent.compact_history()
+                    return JSONResponse({**result, "context": agent.context_stats()},
+                                        headers={"Cache-Control": "no-store"})
+                index = data.get("answer_index")
+                if not isinstance(index, int) or isinstance(index, bool):
+                    index = None
+                result = await agent.verify_data(index)
+                return JSONResponse({**result, "context": agent.context_stats()},
+                                    headers={"Cache-Control": "no-store"})
             if not ready:
                 return JSONResponse({"error": "API-ключ модели не задан. Перезапустите с --ask-key и введите ключ в терминале."}, status_code=503)
             if sid and sid not in chats:
@@ -186,7 +207,8 @@ def create_app(args, env, key, model_factory=None, connector=connection):
                 events = agent.trace.events[offset:]
                 operation_answer = folder_answer(events)
                 return JSONResponse({"session": sid, "answer": operation_answer or answer,
-                    "events": events, "grounding": None if operation_answer else agent.last_grounding},
+                    "events": events, "grounding": None if operation_answer else agent.last_grounding,
+                    "context": agent.context_stats(), "answer_index": agent.last_answer_index},
                     headers={"Cache-Control": "no-store"})
             except Exception as exc:
                 # Incomplete provider histories must not be reused after a failed tool round.

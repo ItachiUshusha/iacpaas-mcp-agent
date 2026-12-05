@@ -149,6 +149,7 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200, response.text)
                 result = response.json()
                 self.assertIn("1 вершина", result["answer"])
+                self.assertEqual(result["answer_index"], 1)
                 self.assertEqual(result["grounding"]["status"], "cited")
                 self.assertEqual(result["grounding"]["sources"][0]["source"], "saved_snapshot")
                 calls = [e for e in result["events"] if e["event"] == "tool_call"]
@@ -157,6 +158,29 @@ class WebTests(unittest.TestCase):
                 self.assertNotIn("test-secret", response.text)
                 followup = client.post("/api/chat", headers=headers, json={"question": "Повтори", "session": result["session"]})
                 self.assertEqual(followup.json()["session"], result["session"])
+                # Verification re-reads the same export and reports a comparable digest.
+                verify = client.post("/api/chat", headers=headers,
+                                     json={"session": result["session"], "action": "verify",
+                                           "answer_index": 1})
+                self.assertEqual(verify.status_code, 200, verify.text)
+                self.assertEqual(verify.json()["status"], "verified")
+                self.assertIn("context", verify.json())
+                # An index outside the stored answers is refused, not guessed.
+                stale = client.post("/api/chat", headers=headers,
+                                    json={"session": result["session"], "action": "verify",
+                                          "answer_index": 99})
+                self.assertEqual(stale.json()["status"], "unavailable")
+                # Compaction is an operation on the stored dialogue, not a question.
+                compact = client.post("/api/chat", headers=headers,
+                                      json={"session": result["session"], "action": "compact"})
+                self.assertEqual(compact.status_code, 200, compact.text)
+                self.assertIn("compacted", compact.json())
+                self.assertIn("context", compact.json())
+                # Without a session there is nothing to verify or compact.
+                self.assertEqual(client.post("/api/chat", headers=headers,
+                                             json={"action": "verify"}).status_code, 409)
+                self.assertEqual(client.post("/api/chat", headers=headers,
+                                             json={"action": "compact"}).status_code, 409)
                 self.assertEqual(client.post("/api/chat", headers=headers, json={"question": "x", "session": result["session"], "reset": True}).status_code, 200)
                 self.assertEqual(client.post("/api/chat", headers=headers, json={"question": "x", "session": result["session"]}).status_code, 404)
 

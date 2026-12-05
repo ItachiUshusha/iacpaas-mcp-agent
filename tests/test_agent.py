@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 
 from agent_core import (Agent, AgentError, Call, Trace, Turn, FUND_LIST_QUERY,
+                        follow_up_question, needs_data_content, needs_data_properties,
                         gas_class_list_question, gas_cleanest_question, gas_comparison_question,
                         gas_component_filter, gas_grade_question, gas_grades_list_question,
                         gas_pair_question, gas_ranking_question, gases_with_impurities_question,
@@ -17,6 +18,7 @@ from agent_core import (Agent, AgentError, Call, Trace, Turn, FUND_LIST_QUERY,
                         gas_cleaner_than_question, resource_lookup_question,
                         folder_list_question, limit_list_question,
                         percent_ranking_question,
+                        root_children_question,
                         should_replay_repeat, source_footer, strip_reasoning_leak)
 from answer_evidence import audit_answer, collect_evidence
 from domain import BASE
@@ -93,8 +95,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     path = results[0]["data"]["resources"][0]["path"]
                     return Turn([Call("4", "count_graph", {"path": path, "depth": 0})])
 
+                def final_answer(results):
+                    # Rule 17: a count from a read is cited by the statistics record.
+                    ref = results[-1]["evidence_refs"][0]["id"]
+                    return Turn(text=f"Снимок: 1 вершина, 0 связей. [{ref}]")
+
                 model = ScriptedModel([Turn([Call("1", "list_inforesources", {"query": "Система"})]),
-                                       read_known, invalid_depth, correct_depth, Turn(text="Снимок: 1 вершина, 0 связей.")])
+                                       read_known, invalid_depth, correct_depth, final_answer])
                 async with connect(transport, "snapshot", child_environment()) as session:
                     agent = Agent(session, model, self.trace)
                     await agent.initialize()
@@ -1201,6 +1208,241 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         decisions = read_events(self.trace, "repeat_decision")
         self.assertEqual([e["replay"] for e in decisions], [False, True])
 
+    async def test_multistep_phrase_is_not_read_as_a_resource_title(self):
+        # Regression: the whole tail («… и перечисли классы …») was searched as a
+        # catalog title, so a shipped example always found nothing.
+        question = ("Найди базу свойств материалов и перечисли классы непосредственно "
+                    "под её корнем. Укажи источник данных и глубину.")
+        self.assertIsNone(resource_lookup_question(question))
+        self.assertEqual(root_children_question(question), ("классы", "свойств материалов"))
+        self.assertEqual(resource_lookup_question("Найди базу по металлам"), "металлам")
+        self.assertEqual(resource_lookup_question("Найди ресурс и посчитай корень"), None)
+        # A title phrase never swallows a second imperative.
+        self.assertIsNone(resource_lookup_question("Найди базу газов и покажи записи"))
+
+    async def test_root_children_fast_path_lists_only_immediate_children(self):
+        title = "База свойств материалов"
+        resource = {"title": title, "path": f"Загрузки/{title}", "resource_id": "7"}
+        listing = {"ok": True, "data": {"source": "configured_catalog",
+                                        "resources": [resource], "total_matches": 1}}
+        export = {"resource": resource, "source": "live_api", "requested_depth": 1,
+                  "export_sha256": "e" * 64,
+                  "root": {"name": title, "successors": [
+                      {"name": "Физические свойства", "meta": "Класс свойств", "successors": []},
+                      {"name": "Механические свойства", "meta": "Класс свойств", "successors": []}]}}
+        model = ScriptedModel([Turn(text="Модель не должна вызываться.")])
+        agent = Agent(None, model, self.trace)
+        agent.tools = {"list_inforesources": {}, "get_subgraph": {}}
+        with patch.object(agent, "execute", side_effect=[
+                listing, listing, listing, {"ok": True, "data": export}]):
+            answer = await agent.answer("Перечисли классы под корнем Базы свойств материалов")
+        self.assertIn("классы под корнем: 2", answer)
+        self.assertIn("Физические свойства", answer)
+        self.assertIn("Механические свойства", answer)
+        self.assertIn("глубина 1", answer)
+        self.assertEqual(agent.last_grounding["status"], "cited")
+        self.assertEqual(model.questions, ["Перечисли классы под корнем Базы свойств материалов"])
+
+    async def test_bare_follow_up_reuses_topic_and_list_grades(self):
+        title = "База технологических газов"
+        resource = {"title": title, "path": f"Загрузки/{title}", "resource_id": "test"}
+        listing = {"ok": True, "data": {"resources": [resource]}}
+
+        def composition(base, prefix, marks):
+            # Evidence ids are hashes: ASCII hex, never Cyrillic letters.
+            return {"resource": resource, "source": "live_api", "requested_depth": 10,
+                    "export_sha256": "d" * 64, "common_impurities": [],
+                    "groups": [{"group": {"evidence_id": f"Eg{prefix}",
+                                          "trail": [title, f"Газы на основе {base}"]},
+                                "matched_records": len(marks), "unranked_records": 0,
+                                "records": [{"record": {"evidence_id": f"Er{prefix}{index}",
+                                                        "trail": [title, mark]},
+                                             "base": base[:2], "shares": []}
+                                            for index, mark in enumerate(marks)]}]}
+
+        argon = {"ok": True, "data": composition("Аргона", "a1", ["Аргон 6.0", "Аргон 5.5"])}
+        helium = {"ok": True, "data": composition("Гелия", "b2", ["Гелий 10.0"])}
+        model = ScriptedModel([])
+        agent = Agent(None, model, self.trace)
+        agent.tools = {"list_inforesources": {}, "analyze_gas_composition": {}}
+        results = [listing, argon, helium, listing, argon, helium]
+        with patch.object(agent, "execute", side_effect=results) as execute:
+            count = await agent.answer("Сколько марок у аргона и гелия?")
+            listed = await agent.answer("Какие?")
+        self.assertIn("Марок с разобранным составом: 3", count)
+        # The follow-up is a new read of both classes, not remembered text.
+        self.assertIn("Марки названных классов — всего 3", listed)
+        self.assertIn("Аргон 6.0 [Era10]", listed)
+        self.assertIn("Гелий 10.0 [Erb20]", listed)
+        self.assertEqual(len(execute.await_args_list), 6)
+        self.assertEqual(agent.last_grounding["status"], "cited")
+        # A bare word is not a topic on its own; it only works after a subject.
+        fresh = Agent(None, ScriptedModel([]), self.trace)
+        self.assertIsNone(fresh.follow_up)
+
+    async def test_compact_history_keeps_whole_turns_and_summarises_old_ones(self):
+        model = ScriptedModel([])
+        model.history = [{"role": "system", "content": "rules"}]
+        agent = Agent(None, model, self.trace)
+        for index in range(6):
+            model.add_user(f"Вопрос {index}")
+            model.add_assistant(f"Ответ {index}")
+        agent.answer_reads = [{"question": f"Q{index}", "reads": []} for index in range(6)]
+        agent.last_answer_index = 6
+        before = agent.context_stats()
+        result = agent.compact_history(keep_turns=2)
+        self.assertTrue(result["compacted"])
+        self.assertEqual(result["dropped_turns"], 4)
+        self.assertEqual(agent.context_stats()["turns"], 3)
+        roles = [item["role"] for item in model.history]
+        # System prefix, one summary pair, then two whole kept turns.
+        self.assertEqual(roles, ["system", "user", "assistant", "user", "assistant",
+                                 "user", "assistant"])
+        self.assertIn("Вопрос 0", model.history[1]["content"])
+        self.assertIn("не подтверждённые данные", model.history[1]["content"])
+        self.assertGreater(before["characters"], 0)
+        # Verification indices follow the answers that stayed in the tail.
+        self.assertEqual([row["question"] for row in agent.answer_reads], ["Q4", "Q5"])
+        self.assertEqual(agent.last_answer_index, 2)
+        # Nothing left to drop: the second call is a no-op.
+        self.assertFalse(agent.compact_history(keep_turns=2)["compacted"])
+
+    async def test_verify_data_compares_fresh_export_digest_and_listing_rows(self):
+        agent = Agent(None, ScriptedModel([]), self.trace)
+        agent.turn_reads = [
+            {"name": "get_subgraph", "arguments": {"path": "P", "depth": 1},
+             "kind": "export", "export_sha256": "a" * 64, "depth": 1, "path": "P"},
+            {"name": "list_inforesources", "arguments": {"query": ""},
+             "kind": "listing", "snapshot": json.dumps([{"title": "T"}]), "path": None, "query": ""},
+        ]
+        same = {"ok": True, "data": {"resource": {"path": "P"}, "requested_depth": 1,
+                                     "export_sha256": "a" * 64, "root": {"name": "R", "successors": []}}}
+        listing = {"ok": True, "data": {"source": "configured_catalog", "resources": [{"title": "T"}]}}
+        agent.answer_reads = [{"question": "Q", "reads": agent.turn_reads}]
+        with patch.object(agent, "execute", side_effect=[same, listing]):
+            result = await agent.verify_data(1)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual([row["status"] for row in result["results"]], ["verified", "verified"])
+        # Verification uses a snapshot and never re-verifies its own reads.
+        self.assertEqual(agent.turn_reads, agent.answer_reads[0]["reads"])
+
+        agent.answer_reads.append({"question": "Q2", "reads": [
+            {"name": "get_subgraph", "arguments": {"path": "P", "depth": 1},
+             "kind": "export", "export_sha256": "a" * 64, "depth": 1, "path": "P"}]})
+        changed = {"ok": True, "data": {"resource": {"path": "P"}, "requested_depth": 1,
+                                        "export_sha256": "b" * 64, "root": {"name": "R", "successors": []}}}
+        with patch.object(agent, "execute", return_value=changed):
+            result = await agent.verify_data(2)
+        self.assertEqual(result["status"], "changed")
+        self.assertEqual(result["results"][0]["before"], "a" * 12)
+        self.assertEqual(result["results"][0]["after"], "b" * 12)
+
+    async def test_verify_data_is_honest_without_a_verifiable_read(self):
+        agent = Agent(None, ScriptedModel([]), self.trace)
+        result = await agent.verify_data()
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("проверять нечего", result["note"])
+        # An answer that is no longer stored cannot be checked by index.
+        result = await agent.verify_data(3)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("не хранится", result["note"])
+
+    async def test_verify_reads_the_exports_of_the_chosen_answer(self):
+        model = ScriptedModel([
+            Turn([Call("1", "search_inforesource", {"path": "Загрузки/База газов", "query": "N"})]),
+            Turn(text="Азот [Enew]."),
+            Turn([Call("2", "search_inforesource", {"path": "Загрузки/База газов", "query": "O"})]),
+            Turn(text="Кислород [Enew].")])
+        agent = Agent(None, model, self.trace)
+        agent.tools = {"search_inforesource": {}, "list_inforesources": {}}
+        agent.known_paths.add("Загрузки/База газов")
+
+        async def read(call):
+            # Bypassing MCP still records the read the way execute() would.
+            result = live_search()
+            agent._record_verifiable_call(call, result["data"])
+            return result
+
+        with patch.object(agent, "execute", side_effect=read):
+            await agent.answer("Что известно про азот?")
+            await agent.answer("А что про кислород?")
+        self.assertEqual([row["question"] for row in agent.answer_reads],
+                         ["Что известно про азот?", "А что про кислород?"])
+        self.assertEqual([row["reads"][0]["arguments"]["query"] for row in agent.answer_reads],
+                         ["N", "O"])
+        seen = []
+
+        async def verify_read(call):
+            seen.append(call.arguments)
+            return live_search()
+
+        with patch.object(agent, "execute", side_effect=verify_read):
+            result = await agent.verify_data(1)
+        self.assertEqual(result["status"], "verified")
+        # The first answer's query is re-read, not the latest one.
+        self.assertEqual(seen, [{"path": "Загрузки/База газов", "query": "N"}])
+
+    async def test_property_question_without_a_read_is_not_answered_from_memory(self):
+        model = ScriptedModel([Turn(text="Аргон тяжелее гелия.")] * 3)
+        agent = Agent(None, model, self.trace)
+        agent.tools = {"list_inforesources": {}}
+        answer = await agent.answer("Что тяжелее — аргон или гелий?")
+        self.assertIn("не прочитала ни одной записи", answer)
+        self.assertNotIn("тяжелее гелия", answer)
+
+    async def test_content_request_without_a_read_is_not_described_from_the_title(self):
+        # Regression from live use: «найди базу газов и покажи записи» was answered
+        # by describing the resource and its depth, with no read and no citations.
+        self.assertTrue(needs_data_content("Найди базу газов и покажи записи"))
+        self.assertTrue(needs_data_content("Сколько записей в базе?"))
+        self.assertFalse(needs_data_content("Привет"))
+        self.assertFalse(needs_data_content("Что тяжелее — аргон или гелий?"))
+        model = ScriptedModel([Turn(text="В базе 42 записи на глубине 3.")] * 3)
+        agent = Agent(None, model, self.trace)
+        agent.tools = {"list_inforesources": {}, "get_subgraph": {}}
+        answer = await agent.answer("Покажи записи базы")
+        self.assertIn("не прочитала ни одной записи", answer)
+        self.assertNotIn("42 записи", answer)
+
+    async def test_gas_property_questions_are_detected_but_listings_are_not(self):
+        for question in ("Что тяжелее — аргон или гелий?", "Чем дышат аквалангисты?",
+                         "Какой газ используют для сварки?", "Из чего состоит воздух?"):
+            self.assertTrue(needs_data_properties(question), question)
+        for question in ("Покажи все базы", "Сколько ресурсов в каталоге?",
+                         "Найди систему единиц физических величин"):
+            self.assertFalse(needs_data_properties(question), question)
+        for question in ("Какие?", "А какие?", "какие", "Перечисли", "Назови их"):
+            self.assertTrue(follow_up_question(question), question)
+        for question in ("Какие марки у аргона?", "Покажи все базы", "что"):
+            self.assertFalse(follow_up_question(question), question)
+
+    async def test_sentence_coverage_shows_which_claims_have_sources(self):
+        from answer_evidence import sentence_coverage
+        text = ("Смешивание аргона и кислорода не даёт реакции. "
+                "В базе у марок указаны примеси CH4 и CO2 [Eabc]. "
+                "Источник — «База технологических газов», глубина 10.")
+        ledger = {"Eabc": {"evidence_id": "Eabc", "source": "live_api", "trail": ["x"]}}
+        audit = audit_answer(text, ledger)
+        self.assertEqual(audit["total_sentences"], 2)
+        self.assertEqual(audit["cited_sentences"], 1)
+        self.assertEqual(audit["coverage"], 0.5)
+        self.assertIn("Смешивание", audit["unsupported_sentences"][0])
+        self.assertEqual(sentence_coverage("Всё подтверждено [Eabc].")["coverage"], 1.0)
+
+    async def test_uncited_answer_after_a_read_becomes_an_honest_scope(self):
+        model = ScriptedModel([
+            Turn([Call("1", "search_inforesource", {"path": "Загрузки/База газов", "query": "N"})]),
+            Turn(text="Общие сведения без ссылок."),
+            Turn(text="Всё ещё без ссылок.")])
+        agent = Agent(None, model, self.trace)
+        agent.tools = {"search_inforesource": {}, "list_inforesources": {}}
+        agent.known_paths.add("Загрузки/База газов")
+        with patch.object(agent, "execute", return_value=live_search()):
+            answer = await agent.answer("Что известно про азот?")
+        self.assertIn("Прямого подтверждения", answer)
+        self.assertIn("Марка А", answer)
+        self.assertNotIn("Общие сведения без ссылок", answer)
+        self.assertEqual(model.questions[0], "Что известно про азот?")
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_openai_roundtrip_retains_reasoning_and_call_ids(self):

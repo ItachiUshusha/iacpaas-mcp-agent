@@ -136,6 +136,30 @@ def revalidate_evidence(history, fresh):
     return ledger
 
 
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z«(])")
+
+
+def sentence_coverage(text):
+    """Split an answer into sentences and mark which ones cite a record.
+
+    This is a structural check, not a semantic one: a sentence with [E...] is
+    tied to a record, a sentence without one is the model's own text. Reporting
+    the split lets a reader see how much of the answer stands on data.
+    """
+    raw = [part.strip() for part in SENTENCE_SPLIT.split(text) if part.strip()]
+    covered, uncovered = [], []
+    for sentence in raw:
+        # A source footer and the verification note are metadata, not claims.
+        if sentence.casefold().startswith(("источник", "предел", "считаются",
+                                           "показаны", "прочитана", "это ")):
+            continue
+        (covered if CITATION.search(sentence) else uncovered).append(sentence)
+    total = len(covered) + len(uncovered)
+    return {"total_sentences": total, "cited_sentences": len(covered),
+            "unsupported_sentences": [s[:160] for s in uncovered[:5]],
+            "coverage": round(len(covered) / total, 2) if total else 1.0}
+
+
 def audit_answer(text, evidence, history=None):
     cited = list(dict.fromkeys(ref for group in CITATION.findall(text)
                                for ref in re.findall(r"E[A-Za-z0-9]+", group)))
@@ -154,4 +178,4 @@ def audit_answer(text, evidence, history=None):
         note += " Часть ссылок получена в предыдущих вопросах и ещё не подтверждена повторным чтением того же экспорта."
     return {"status": status, "note": note, "invalid_citations": invalid,
             "historical_citations": historical, "unknown_citations": unknown, "sources": sources,
-            "available_evidence_count": len(evidence)}
+            "available_evidence_count": len(evidence), **sentence_coverage(text)}

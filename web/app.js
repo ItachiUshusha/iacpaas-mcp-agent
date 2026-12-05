@@ -19,7 +19,29 @@ function message(role,text){
   const el=document.createElement('article');el.className='message '+role;
   const label=document.createElement('strong');label.className='speaker';label.textContent=role==='user'?'ВЫ':'АГЕНТ';
   const content=document.createElement('div');content.className='content';content.textContent=text;
-  el.append(label,content);history.append(el);history.scrollTop=history.scrollHeight;updateJump();return el;
+  el.append(label,content);history.append(el);history.scrollTop=history.scrollHeight;updateJump();
+  if(role==='user')editable(el,content,text);
+  return el;
+}
+
+// 5) The question stays editable: fix a typo and resend instead of retyping.
+function editable(el,content,text){
+  content.tabIndex=0;content.title='Нажмите, чтобы изменить вопрос и отправить заново';
+  content.addEventListener('click',()=>{
+    if(busy||el.querySelector('textarea'))return;
+    const box=document.createElement('textarea');box.value=content.textContent;box.rows=2;box.maxLength=8000;
+    const bar=document.createElement('div');bar.className='edit-bar';
+    const again=document.createElement('button');again.type='button';again.textContent='Отправить изменённый';
+    const cancel=document.createElement('button');cancel.type='button';cancel.className='outline';cancel.textContent='Отмена';
+    bar.append(again,cancel);content.replaceChildren(box,bar);box.focus();box.setSelectionRange(box.value.length,box.value.length);
+    cancel.onclick=()=>content.replaceChildren(document.createTextNode(text));
+    again.onclick=()=>{
+      const value=box.value.trim();if(!value)return;
+      // Close the editor before sending, so the resend cannot be clicked twice.
+      content.replaceChildren(document.createTextNode(value));again.disabled=true;
+      send(value);
+    };
+  });
 }
 
 function facts(el,items){
@@ -75,6 +97,75 @@ function events(el,items){
   el.append(log);
 }
 
+// 6) Verification panel: a fresh read, not a re-reading of the wording.
+function verifyButton(el,answerIndex){
+  const bar=document.createElement('div');bar.className='answer-actions';
+  const button=document.createElement('button');button.type='button';button.className='outline';button.textContent='Проверить данные';
+  const status=document.createElement('span');status.className='verify-status';status.setAttribute('role','status');
+  bar.append(button,status);el.append(bar);
+  button.onclick=async()=>{
+    if(busy||!session)return;
+    button.disabled=true;status.textContent='Перечитываю тот же экспорт…';
+    try{
+      const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Chat-Token':token},
+        body:JSON.stringify({session,question:'Проверить данные',action:'verify',answer_index:answerIndex})});
+      const data=await r.json();
+      if(!r.ok){status.textContent=data.error||'Не удалось проверить данные.';button.disabled=false;return;}
+      bar.replaceChildren(verificationPanel(data));
+    }catch{status.textContent='Соединение прервано: данные не проверены.';}
+    button.disabled=false;
+  };
+}
+
+function verificationPanel(data){
+  const box=document.createElement('section');box.className='grounding '+
+    (data.status==='verified'?'cited':data.status==='changed'?'invalid_citations':'uncited');
+  const title=document.createElement('strong');
+  title.textContent=data.status==='verified'?'ДАННЫЕ ПОДТВЕРЖДЕНЫ ПОВТОРНЫМ ЧТЕНИЕМ':
+    data.status==='changed'?'ДАННЫЕ ИЗМЕНИЛИСЬ ПОСЛЕ ОТВЕТА':'ПРОВЕРКА НЕ ВЫПОЛНЕНА';
+  const note=document.createElement('p');note.textContent=data.note||'';box.append(title,note);
+  if(data.results?.length){
+    const list=document.createElement('ul');
+    for(const row of data.results){
+      const li=document.createElement('li');
+      const state={verified:'совпало',changed:'изменилось',error:'ошибка'}[row.status]||row.status;
+      li.textContent=(row.tool||'')+(row.path?' · '+row.path:'')+(row.query?' · «'+row.query+'»':'')+
+        ' — '+state+(row.before?' ('+row.before+' → '+row.after+')':'')+(row.detail?' · '+row.detail:'');
+      list.append(li);
+    }
+    box.append(list);
+  }
+  const scope=document.createElement('p');
+  scope.textContent='Сравнивается отпечаток того же экспорта. Это не проверка смысла формулировок.';
+  box.append(scope);
+  return box;
+}
+
+// 1) Context meter: how much history the model sees in this dialogue.
+function showContext(context){
+  if(!context)return;
+  const bar=$('#context-bar'),label=$('#context-label'),button=$('#compact');
+  bar.hidden=false;button.hidden=!(context.turns>3);
+  label.textContent=`Контекст: ${context.turns} ход(ов), ${context.messages} сообщений, ${Math.round(context.characters/1024)} КБ`+
+    (context.compacted?' · история сжата':'');
+}
+
+$('#compact').addEventListener('click',async()=>{
+  if(busy||!session)return;
+  const button=$('#compact');button.disabled=true;
+  try{
+    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Chat-Token':token},
+      body:JSON.stringify({session,question:'Сжать историю',action:'compact'})});
+    const data=await r.json();
+    if(!r.ok){$('#hint').textContent=data.error||'Не удалось сжать историю.';button.disabled=false;return;}
+    showContext(data.context);
+    message('assistant',data.compacted
+      ?`История сжата: ${data.dropped_turns} старых ход(ов) заменены краткой сводкой. Теперь модель видит ${data.messages} сообщений.`
+      :(data.reason||'История не изменилась.'));
+  }catch{$('#hint').textContent='Соединение прервано: история не сжата.';}
+  button.disabled=false;
+});
+
 async function status(){
   try{
     const r=await fetch('/api/status');if(!r.ok)throw Error();const s=await r.json();token=s.token;
@@ -98,7 +189,9 @@ async function send(question,action=''){
     preservedTop=history.scrollTop;followReply=Math.abs(preservedTop-waitingTop)<8;
     renderChatMarkdown(answer.querySelector('.content'),data.answer||data.error||'Не удалось получить ответ.');
     if(!r.ok)answer.classList.add('error');
+    if(data.context)showContext(data.context);
     grounding(answer,data.grounding);
+    if(data.grounding)verifyButton(answer,data.answer_index);
     comparison(answer,data.events);ranking(answer,data.events);facts(answer,data.events);events(answer,data.events);
   }catch{
     answer.querySelector('.content').textContent='Соединение прервано. Ответ не подтверждён; начните новый диалог перед повтором.';answer.classList.add('error');
@@ -119,6 +212,7 @@ $('#reset').addEventListener('click',async()=>{
   try{
     if(session){const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Chat-Token':token},body:JSON.stringify({session,question:'reset',reset:true})});if(!r.ok)throw Error();}
     session='';$('#messages').replaceChildren();message('assistant','Новый диалог. Что исследуем?');
+    $('#context-bar').hidden=true;$('#context-label').textContent='Контекст: 0 сообщений';$('#compact').hidden=true;
   }catch{$('#hint').textContent='Не удалось завершить диалог. Проверьте соединение.';}
 });
 status();
@@ -129,6 +223,21 @@ function grounding(el,audit){
   const title=document.createElement('strong');
   title.textContent=audit.status==='cited'?'ССЫЛКИ НА ЗАПИСИ ПРОВЕРЕНЫ':'ВЫВОД НЕ ПОДТВЕРЖДЁН ССЫЛКАМИ';
   const note=document.createElement('p');note.textContent=audit.note;panel.append(title,note);
+  if(audit.total_sentences>1){
+    const coverage=document.createElement('p');
+    coverage.textContent=`Ссылками подкреплено ${audit.cited_sentences} из ${audit.total_sentences} утверждений`+
+      (audit.coverage<1?' — остальные относятся к пояснениям или оговоркам.':' — все утверждения подкреплены.');
+    panel.append(coverage);
+    if(audit.unsupported_sentences?.length && audit.coverage<1){
+      const details=document.createElement('details'),summary=document.createElement('summary');
+      summary.textContent='Утверждения без прямой ссылки';
+      const list=document.createElement('ul');
+      for(const sentence of audit.unsupported_sentences){
+        const li=document.createElement('li');li.textContent=sentence;list.append(li);
+      }
+      details.append(summary,list);panel.append(details);
+    }
+  }
   for(const [label,refs] of [
     ['Требуют повторного чтения',audit.historical_citations],
     ['Не найдены в полученных данных',audit.unknown_citations]

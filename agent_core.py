@@ -464,17 +464,65 @@ def resource_lookup_question(text):
         return None
     if re.search(r"(?i)\bфонд\w*|\bкаталог\w*", text):
         return None
+    if root_children_question(text):
+        # «Найди базу X и перечисли классы под корнем» is answered by the
+        # root-children path; treating it as a title lookup would drop the task.
+        return None
     match = RESOURCE_LOOKUP_QUERY.match(text.strip())
     if not match:
         return None
     term = " ".join(match.group("term").split())
     if not term or len(term) > 100:
         return None
-    # «Найди ресурс и посчитай корень» is a multi-step task, not a title lookup:
-    # the term must not start with a conjunction or a second verb.
-    if re.match(r"(?i)^(?:и|а|но|затем|потом|посчитай|прочитай|покажи|сколько)\b", term):
+    # A title phrase never contains a second imperative. «Найди базу X и
+    # перечисли классы под корнем» is a two-step task: the whole tail once became
+    # the searched title, and no resource could match that phrase. Such requests
+    # belong to the dedicated multi-step paths or to the model, not to a lookup.
+    if re.search(r"(?i)\b(?:перечисли|покажи|прочитай|посчитай|укажи|выведи|"
+                 r"сравни|назови|опиши|найди|посчитай)\w*\b", term):
+        return None
+    if len(term.split()) > 8:
         return None
     return term
+
+
+ROOT_CHILDREN_QUERY = re.compile(
+    r"(?i)(?:перечисли|покажи|выведи|назови|дай|какие|список)\s+"
+    r"(?P<what>класс\w*|запис\w*|элемент\w*|ресурс\w*|дочерн\w*|ветк\w*|раздел\w*|"
+    r"марк\w*|потомк\w*)"
+    r"(?:\s+непосредственно)?\s+(?:под|в|у)\s+"
+    r"(?:(?:её|его|их|этого|этой)\s+)?(?:корн\w*|начал\w*|вершин\w*)"
+)
+RESOURCE_PHRASE = re.compile(
+    r"(?i)(?:найди|найти|прочитай|открой|выбери)?\s*"
+    r"(?:баз\w*|ресурс\w*|онтологи\w*|справочник\w*|систем\w*)\s+"
+    r"(?P<target>.+?)(?:\s*,|\s+и\s+(?:перечисл|покаж|вывед|назов|дай|посчит|укаж)|$)"
+)
+
+
+def root_children_question(text):
+    """Return (what, target) for «перечисли классы под корнем Базы …».
+
+    The examples ship this exact wording, so it must list the real top-level
+    children of the named resource instead of being read as a title search.
+    """
+    if CONTINUATION.search(text) or MUTATION_COMMAND.search(text):
+        return None
+    if re.search(r"(?i)\([0-9]+\)\s*[^)]*\)|[0-9]", text):
+        return None
+    match = ROOT_CHILDREN_QUERY.search(text)
+    if not match:
+        return None
+    target = RESOURCE_PHRASE.search(text)
+    if not target:
+        return None
+    phrase = " ".join(target.group("target").split()).strip(" «»\"'“”?!.,;:")
+    if not phrase or len(phrase.split()) > 8:
+        return None
+    if re.search(r"(?i)\b(?:перечисли|покажи|прочитай|посчитай|укажи|выведи|"
+                 r"сравни|назови|опиши|найди)\w*\b", phrase):
+        return None
+    return match.group("what"), phrase
 
 
 def folder_list_question(text):
@@ -596,6 +644,29 @@ def gas_class_list_question(text):
             or "газ" in value):
         return None
     return True
+
+
+FOLLOW_UP_QUERY = re.compile(
+    r"(?i)^(?:а\s+|и\s+|ну\s+)?(?:"
+    r"какие(?:\s+(?:именно|ещё|еще|это|они|марки|сорта|из\s+них))?"
+    r"|каких(?:\s+именно)?"
+    r"|какой(?:\s+именно)?"
+    r"|назови(?:\s+(?:их|все|всё|марки|сорта|список))?"
+    r"|перечисли(?:\s+(?:их|все|всё|марки|сорта))?"
+    r"|покажи(?:\s+(?:их|все|всё|список|марки))?"
+    r"|список(?:\s+(?:их|марок|сортов))?"
+    r"|что\s+(?:именно|конкретно)"
+    r")[\s?!.]*$"
+)
+
+
+def follow_up_question(text):
+    """True for a bare «Какие?» that only makes sense against the previous answer.
+
+    Such a word carries no subject and no tool arguments, so it must be answered
+    from remembered context; sending it to the model produces an uncited reply.
+    """
+    return bool(FOLLOW_UP_QUERY.match(text.strip()))
 
 
 def gas_grades_count_question(text):
@@ -1029,6 +1100,57 @@ def has_composition_evidence(refs):
     return False
 
 
+PROPERTY_QUERY = re.compile(
+    r"(?i)(?:тяжел\w*|легче|легк\w*|плотн\w*|цвет\w*|запах\w*|температур\w*|"
+    r"кипен\w*|плав\w*|давлен\w*|вязк\w*|растворим\w*|токсич\w*|горюч\w*|"
+    r"взрывоопас\w*|реагир\w*|смеша\w*|смеси\w*|сварк\w*|дыш\w*|"
+    r"применя\w*|использу\w*|стоит|стоимость|цен[аыу]|дорог\w*|дешев\w*|"
+    r"вредн\w*|опасн\w*|вкус\w*)"
+)
+
+
+# Words that imply a gas without naming one: «чем дышат», «для сварки».
+IMPLICIT_GAS_QUERY = re.compile(
+    r"(?i)(?:дыш\w*|дыхан\w*|акваланг\w*|сварк\w*|сварщик\w*|баллон\w*|"
+    r"атмосфер\w*|воздух\w*|дыхательн\w*)"
+)
+
+
+def needs_data_properties(question):
+    """True when a question asks about a gas property, not just a resource listing.
+
+    Such a question must be answered from a read, never from general knowledge:
+    the resource may have the property, and if it does not, that is the answer.
+    """
+    if not (GAS_QUERY.search(question) or IMPLICIT_GAS_QUERY.search(question)):
+        return False
+    return bool(PROPERTY_QUERY.search(question) or IMPLICIT_GAS_QUERY.search(question))
+
+
+# A request to show, read, list or count the contents of a resource. The answer
+# must come from a real read: «покажи записи базы» describes records, not a title.
+CONTENT_REQUEST_QUERY = re.compile(
+    r"(?i)(?:покаж\w*|перечисл\w*|вывед\w*|прочит\w*|посчит\w*|назов\w*|"
+    r"список|содержим\w*|сколько|какие\s+(?:запис\w*|класс\w*|марк\w*|"
+    r"ресурс\w*|элемент\w*|ветк\w*|раздел\w*))"
+)
+CONTENT_OBJECT_QUERY = re.compile(
+    r"(?i)(?:запис\w*|класс\w*|марк\w*|ресурс\w*|элемент\w*|ветк\w*|"
+    r"раздел\w*|содержим\w*|вершин\w*|связ\w*|корн\w*|фрагмент\w*|"
+    r"баз\w*|онтологи\w*|справочник\w*|каталог\w*)"
+)
+
+
+def needs_data_content(question):
+    """True when the user asks what a resource contains.
+
+    Such a request is a promise to read: a fluent description of the resource,
+    its depth or its records without one read is a fabrication, even if the
+    title happens to be real.
+    """
+    return bool(CONTENT_REQUEST_QUERY.search(question) and CONTENT_OBJECT_QUERY.search(question))
+
+
 def needs_composition_answer(question):
     return bool(COMPOSITION_QUERY.search(question) and (GAS_QUERY.search(question) or detect_bases(question)))
 
@@ -1242,6 +1364,15 @@ class Agent:
         self.last_grounding = audit_answer('', {})
         self.calls_in_turn = 0
         self.structure_depth = None
+        self.follow_up = None
+        # Every successful read of this turn, so «Проверить данные» can re-read
+        # the same export and compare its digest instead of trusting memory.
+        self.turn_reads = []
+        # One snapshot per answered turn, so «Проверить данные» under an older
+        # answer re-reads that answer's exports, not the latest turn's.
+        self.answer_reads = []
+        self.last_answer_index = None
+        self.compactions = []
 
     async def initialize(self):
         await self.session.initialize()
@@ -1321,11 +1452,33 @@ class Agent:
             if result.get("ok"):
                 return failure("MCP_TOOL_ERROR", "Сервер отметил результат как ошибку.", "Не используйте его как успешные данные.")
             return result
+        data = result.get("data") or {}
         if call.name in DISCOVERY_TOOLS:
-            for row in result["data"]["resources"]:
+            for row in data["resources"]:
                 self.known_paths.add(row["path"])
                 self.known_resources[row["path"]] = row
+        if isinstance(data, dict):
+            self._record_verifiable_call(call, data)
         return result
+
+    def _record_verifiable_call(self, call, data):
+        """Remember a read whose repeat can be compared by content digest.
+
+        Listings have no digest, so they are verified by re-running the same
+        query and comparing the returned rows instead.
+        """
+        arguments = json.loads(call.arguments) if isinstance(call.arguments, str) else dict(call.arguments)
+        if call.name in DISCOVERY_TOOLS:
+            snapshot = json.dumps(data.get("resources"), ensure_ascii=False, sort_keys=True)
+            self.turn_reads.append({"name": call.name, "arguments": arguments,
+                                    "kind": "listing", "snapshot": snapshot,
+                                    "path": None, "query": arguments.get("query")})
+            return
+        if call.name in READ_ONLY_TOOLS and data.get("export_sha256"):
+            self.turn_reads.append({"name": call.name, "arguments": arguments,
+                                    "kind": "export", "export_sha256": data["export_sha256"],
+                                    "depth": data.get("requested_depth"),
+                                    "path": (data.get("resource") or {}).get("path")})
 
     def record_answer(self, text):
         """Make sure the final text is in the model history for the next turn.
@@ -1388,6 +1541,9 @@ class Agent:
         # The next turn must see what was actually answered. Without this a
         # follow-up like «удвой список» has no list to work with.
         self.record_answer(text)
+        self.answer_reads.append({"question": self.user_request,
+                                  "reads": [dict(item) for item in self.turn_reads]})
+        self.last_answer_index = len(self.answer_reads)
         self.last_grounding = audit_answer(text, ledger, self.evidence)
         self.trace.add("answer_grounding", **self.last_grounding)
         self.trace.add("assistant", text=text)
@@ -1591,7 +1747,7 @@ class Agent:
             if not result["ok"]:
                 return None, None, result
             data = result["data"]
-            total = max(total, data["total_matches"])
+            total = max(total, data.get("total_matches", len(data.get("resources") or [])))
             evidence.update({item["evidence_id"]: item for item in collect_evidence(data)})
             for row in data["resources"]:
                 if row["path"] not in seen:
@@ -1728,6 +1884,58 @@ class Agent:
                       "Для полного перечня увеличьте глубину до 2–3.",
                   source_footer(resource, data)]
         return "\n".join(lines), evidence
+
+    async def list_root_children(self, what, target):
+        """List the immediate children of a named resource's root, in code.
+
+        «Перечисли классы под корнем Базы …» must read depth 1 of that exact
+        resource. Each child is cited by the pointer it occupies in the export,
+        so the list cannot come from a model's memory.
+        """
+        async def run(name, arguments):
+            result = await self.execute(Call(name, name, arguments))
+            if result.get("ok"):
+                self.calls_in_turn += 1
+            self.trace.add("tool_call", name=name, arguments=arguments, result=result)
+            return result
+
+        rows, listing, total = await self.find_catalog_rows(run, target)
+        if rows is None:
+            error = (total or {}).get("error") or {}
+            return (f"Не удалось найти ресурс: {error.get('message', 'нет ответа')} "
+                    f"{(error.get('hint') or '')}".strip(), listing or {})
+        if not rows:
+            return (f"В настроенном каталоге MCP нет ресурса по запросу «{target}». "
+                    f"«Покажи все базы» выводит полный список.", listing)
+        resource = pick_catalog_resource(rows, self.user_request)
+        result = await run("get_subgraph", {"path": resource["path"], "depth": 1, "max_nodes": 200})
+        if not result["ok"]:
+            error = result["error"]
+            return (f"Не удалось прочитать «{resource['title']}»: {error['message']} "
+                    f"{(error.get('hint') or '')}".strip(), listing)
+        data = result["data"]
+        listing.update({item["evidence_id"]: item for item in collect_evidence(data)})
+        children = (data.get("root") or {}).get("successors") or []
+        root_ref = next(iter(listing), None)
+        if not children:
+            marker = f" [{root_ref}]" if root_ref else ""
+            return (f"У корня «{resource['title']}» на глубине 1 нет дочерних узлов{marker}. "
+                    f"Это ограничение прочитанной глубины, а не доказательство пустого ресурса.",
+                    listing)
+        lines = [f"**{resource['title']} — {what} под корнем: {len(children)}**", ""]
+        for index, child in enumerate(children, start=1):
+            name = child.get("name") or child.get("value") or child.get("link") or "(без названия)"
+            meta = child.get("meta")
+            suffix = f" — {meta}" if meta else ""
+            lines.append(f"{index}. **{name}**{suffix}")
+        lines += ["", f"Прочитана глубина {data.get('requested_depth', 1)}; перечислены "
+                      "только непосредственные потомки корня, без вложенных веток.",
+                  source_footer(resource, data)]
+        if root_ref:
+            lines.append("")
+            lines.append(f"Корень прочитанного фрагмента: [{root_ref}] "
+                         f"{' → '.join([resource['title']])}.")
+        return "\n".join(lines), listing
 
     async def explain_percent_ranking(self, target):
         """Say which numeric percentages a resource actually contains, in code."""
@@ -2181,8 +2389,13 @@ class Agent:
                   source_footer(resource, data)]
         return "\n".join(lines), evidence
 
-    async def count_gas_grades_for(self, bases):
-        """Count grades of each named class from one export per class, in code."""
+    async def count_gas_grades_for(self, bases, list_grades=False):
+        """Count grades of each named class from one export per class, in code.
+
+        list_grades=True answers the bare follow-up «Какие?»: the same classes are
+        re-read and each grade is listed with its own citation, so the follow-up
+        never relies on remembered text.
+        """
         async def run(name, arguments):
             result = await self.execute(Call(name, name, arguments))
             if result.get("ok"):
@@ -2212,6 +2425,18 @@ class Agent:
                     if group["unranked_records"] else "")
             blocks.append(f"- **{group['group']['trail'][-1]}** "
                           f"[{group['group']['evidence_id']}] — марок: {count}{note}")
+            if list_grades:
+                blocks.append("")
+                blocks.extend(f"  - {record['record']['trail'][-1]} "
+                              f"[{record['record']['evidence_id']}]"
+                              for record in group["records"])
+                blocks.append("")
+        if list_grades:
+            blocks = blocks[:-1] if blocks and blocks[-1] == "" else blocks
+            lines = [f"**Марки названных классов — всего {total}**", "", *blocks, "",
+                     "Показаны только записи с числовыми долями компонентов.",
+                     source_footer(resource, data)]
+            return "\n".join(lines), evidence
         lines = [f"**Марок с разобранным составом: {total}**", "", *blocks, "",
                  "Считаются только записи с числовыми долями компонентов.",
                  source_footer(resource, data)]
@@ -2758,6 +2983,30 @@ class Agent:
                   source_footer(resource, data)]
         return "\n".join(lines), evidence
 
+    def ungrounded_fallback(self, ledger, reason):
+        """Say that the model's text was not tied to the data, and show the scope.
+
+        A read happened, so silence would waste it; but an uncited answer would be
+        exactly the general-knowledge guess this agent must not present. The
+        fallback cites what was read and states the limit without inventing facts.
+        """
+        lines = [f"Прямого подтверждения в прочитанных записях нет, поэтому " + reason, ""]
+        shown = 0
+        for ref, item in ledger.items():
+            if item.get("source") not in ("live_api", "saved_snapshot"):
+                continue
+            trail = " → ".join(item.get("trail") or []) or item.get("pointer") or "(корень)"
+            lines.append(f"- {trail} [{ref}]")
+            shown += 1
+            if shown >= 6:
+                break
+        if not shown:
+            lines.append("Чтения с подтверждаемым отпечатком экспорта в этом ходе не было.")
+        lines += ["", "Чтобы получить ответ, уточните свойство или раздел: агент отвечает "
+                      "только по данным IACPaaS, а не по общим сведениям о газах."]
+        self.trace.add("answer_guard", reason="ungrounded_after_read")
+        return "\n".join(lines)
+
     async def finish_reads(self, searches, evidence=None):
         self.request_completion(
             "Заверши ответ на исходный вопрос по уже полученным данным IACPaaS. "
@@ -2798,6 +3047,161 @@ class Agent:
                              f"[{item['evidence_id']}].")
         return self.finish("\n".join(lines), evidence)
 
+    async def verify_data(self, answer_index=None):
+        """Re-read the exports behind one answer and compare their digests.
+
+        Citations prove that a record existed when it was read. This check
+        proves that the same export still has the same content: it is a fresh
+        read, not a judgement about the wording of the answer. answer_index
+        selects the answer; without it the latest answered turn is used.
+        """
+        if answer_index:
+            if not 1 <= answer_index <= len(self.answer_reads):
+                return {"status": "unavailable",
+                        "note": "Этот ответ уже не хранится в памяти диалога: "
+                                "проверить его можно только сразу после ответа."}
+            source = self.answer_reads[answer_index - 1]["reads"]
+        else:
+            source = self.answer_reads[-1]["reads"] if self.answer_reads else []
+        reads = []
+        seen = set()
+        for item in source:
+            key = (item["name"], json.dumps(item["arguments"], sort_keys=True, ensure_ascii=False))
+            if key in seen:
+                continue
+            seen.add(key)
+            reads.append(item)
+        if not reads:
+            return {"status": "unavailable",
+                    "note": "В прошлом ответе не было чтений с отпечатком экспорта: "
+                            "проверять нечего. Ссылки на каталог так не проверяются."}
+        results, evidence = [], {}
+        for index, item in enumerate(reads, start=1):
+            call = Call(f"verify-{index}", item["name"], dict(item["arguments"]))
+            try:
+                result = await self.execute(call)
+            except Exception:
+                results.append({"tool": item["name"], "path": item["path"],
+                                "status": "error", "detail": "Сбой соединения с MCP."})
+                continue
+            if not result.get("ok"):
+                error = result.get("error") or {}
+                results.append({"tool": item["name"], "path": item["path"],
+                                "status": "error",
+                                "detail": " ".join(filter(None, (error.get("message"), error.get("hint"))))})
+                continue
+            data = result.get("data") or {}
+            evidence.update({ref["evidence_id"]: ref for ref in collect_evidence(data)})
+            if item["kind"] == "listing":
+                fresh = json.dumps(data.get("resources"), ensure_ascii=False, sort_keys=True)
+                same = fresh == item["snapshot"]
+                results.append({"tool": item["name"], "path": item["path"],
+                                "query": item.get("query"),
+                                "status": "verified" if same else "changed",
+                                "before": f"{len(json.loads(item['snapshot'] or '[]'))} строк",
+                                "after": f"{len(data.get('resources') or [])} строк"})
+                continue
+            digest = data.get("export_sha256")
+            same = digest == item["export_sha256"]
+            results.append({"tool": item["name"], "path": item["path"],
+                            "depth": data.get("requested_depth", item["depth"]),
+                            "status": "verified" if same else "changed",
+                            "before": item["export_sha256"][:12],
+                            "after": (digest or "")[:12]})
+        status = ("changed" if any(row["status"] == "changed" for row in results)
+                  else "error" if all(row["status"] == "error" for row in results)
+                  else "verified")
+        notes = {
+            "verified": "Экспорт перечитан: отпечаток совпал, данные не менялись с момента ответа.",
+            "changed": "Экспорт изменился после ответа: прежние выводы относились к старой версии данных.",
+            "error": "Повторное чтение не удалось. Это не подтверждение и не опровержение ответа.",
+        }
+        self.evidence.update(evidence)
+        self.trace.add("data_verification", status=status, results=results)
+        return {"status": status, "note": notes[status], "results": results}
+
+    def context_stats(self):
+        """Describe the model context: messages, characters and a rough size.
+
+        The UI shows this so a user can see the history growing before it starts
+        to crowd out the question.
+        """
+        history = getattr(self.model, "history", []) or []
+        text = json.dumps(history, ensure_ascii=False, default=str)
+        turns = sum(1 for item in history
+                    if isinstance(item, dict) and item.get("role") == "user")
+        return {"messages": len(history), "turns": turns, "characters": len(text),
+                "compacted": bool(getattr(self, "compactions", []))}
+
+    def _turn_ranges(self, history):
+        """Split history into (system prefix, whole turns) by user messages."""
+        starts = [index for index, item in enumerate(history)
+                  if isinstance(item, dict) and item.get("role") == "user"]
+        if not starts:
+            return len(history), []
+        ranges = []
+        for position, start in enumerate(starts):
+            end = starts[position + 1] if position + 1 < len(starts) else len(history)
+            ranges.append((start, end))
+        return starts[0], ranges
+
+    @staticmethod
+    def _turn_summary(history, start, end):
+        question = assistant = ""
+        for item in history[start:end]:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            content = item.get("content")
+            if role == "user" and not question and isinstance(content, str):
+                question = " ".join(content.split())
+            elif role == "assistant" and isinstance(content, str) and content.strip():
+                assistant = " ".join(content.split())
+        question = question[:220]
+        assistant = assistant[:260]
+        if question and assistant:
+            return f"- Вопрос: {question} Ответ: {assistant}"
+        return f"- Вопрос: {question}" if question else ""
+
+    def compact_history(self, keep_turns=2):
+        """Replace older turns with one short in-code summary.
+
+        Whole turns are removed, never single tool messages, so a tool call can
+        never lose its result. The summary is built from the dialogue itself: it
+        is a memory aid, not a new source of facts.
+        """
+        history = getattr(self.model, "history", None)
+        if not isinstance(history, list):
+            return {"compacted": False, "reason": "У модели нет истории в памяти."}
+        prefix, ranges = self._turn_ranges(history)
+        if len(ranges) <= keep_turns + 1:
+            # context_stats() also reports whether an earlier call compacted the
+            # history, so the explicit result must come after it.
+            return {**self.context_stats(), "compacted": False,
+                    "reason": "Сжимать пока нечего: диалог короткий."}
+        dropped, kept = ranges[:-keep_turns], ranges[-keep_turns:]
+        lines = [self._turn_summary(history, start, end) for start, end in dropped]
+        lines = [line for line in lines if line]
+        summary = ("Краткая сводка предыдущих ходов этого диалога. "
+                   "Это память о разговоре, а не подтверждённые данные: "
+                   "для фактов нужен новый вызов инструмента.\n\n" + "\n".join(lines[-12:]))
+        replacement = [{"role": "user", "content": summary},
+                       {"role": "assistant", "content": "Принято. Продолжаю с учётом сводки."}]
+        head = history[:prefix]
+        tail = history[kept[0][0]:]
+        history[:] = head + replacement + tail
+        # A stored retry context points at the old history length; after a
+        # compaction that offset would delete the wrong slice, so it is dropped.
+        self.retry_context = None
+        # Verification indices refer to answers that may now be part of the
+        # summary. Keep only the answers that remained in the visible tail.
+        self.answer_reads = self.answer_reads[-len(kept):] if self.answer_reads else []
+        self.last_answer_index = len(self.answer_reads) or None
+        self.compactions.append({"dropped_turns": len(dropped), **self.context_stats()})
+        self.trace.add("context_compacted", dropped_turns=len(dropped),
+                       messages=len(history), characters=len(json.dumps(history, ensure_ascii=False, default=str)))
+        return {"compacted": True, "dropped_turns": len(dropped), **self.context_stats()}
+
     async def answer(self, question):
         if len(question) > 8000:
             raise AgentError("Вопрос длиннее 8000 символов. Сократите запрос.")
@@ -2833,17 +3237,34 @@ class Agent:
         self.user_request = question
         self.calls_in_turn = 0
         self.structure_depth = None
+        self.turn_reads = []
         self.trace.add("user", text=question)
         self.model.add_user(question)
+        # A bare follow-up («Какие?») refers to the topic of the previous turn. A
+        # full question starts a new topic, so a stale subject is never inherited.
+        topic, self.follow_up = self.follow_up, None
         if "list_fund_resources" in self.tools and FUND_LIST_QUERY.fullmatch(question.strip()):
             answer = await self.list_current_fund()
             self.model.add_assistant(answer)
             self.last_grounding = None
             self.trace.add("assistant", text=answer)
             return answer
+        if follow_up_question(question) and topic:
+            kind, subject = topic
+            if (kind == "grades"
+                    and {"list_inforesources", "analyze_gas_composition"} <= self.tools.keys()):
+                answer, evidence = await self.count_gas_grades_for(subject, list_grades=True)
+                self.evidence.update(evidence)
+                self.follow_up = ("grades", subject)
+                return self.finish(answer, evidence, absence_checked=True)
         percent_rank = percent_ranking_question(question)
         if percent_rank and {"list_inforesources", "get_subgraph"} <= self.tools.keys():
             answer, evidence = await self.explain_percent_ranking(percent_rank)
+            self.evidence.update(evidence)
+            return self.finish(answer, evidence, absence_checked=True)
+        root_children = root_children_question(question)
+        if root_children and {"list_inforesources", "get_subgraph"} <= self.tools.keys():
+            answer, evidence = await self.list_root_children(*root_children)
             self.evidence.update(evidence)
             return self.finish(answer, evidence, absence_checked=True)
         lookup = resource_lookup_question(question)
@@ -2941,6 +3362,7 @@ class Agent:
         if multi_grades and {"list_inforesources", "analyze_gas_composition"} <= self.tools.keys():
             answer, evidence = await self.count_gas_grades_for(multi_grades)
             self.evidence.update(evidence)
+            self.follow_up = ("grades", multi_grades)
             return self.finish(answer, evidence, absence_checked=True)
         grades = gas_grades_list_question(question)
         if grades and {"list_inforesources", "analyze_gas_composition"} <= self.tools.keys():
@@ -2978,12 +3400,16 @@ class Agent:
         searches = {}
         needs_live_data = needs_composition_answer(question)
         needs_impurity = needs_impurity_answer(question)
+        # Any read that produced citations counts as grounding; a catalog listing
+        # alone is a read, and is handled by the ungrounded guard above.
+        loads_data = False
         turn_evidence = {} if needs_live_data else None
         no_live_data = ("Для этого вопроса не получены записи составов из IACPaaS. "
                         "Проверьте журнал вызовов и доступ к ресурсу с составами.")
         retried_without_data = False
         retried_composition = False
         retried_citations = False
+        retried_ungrounded = False
         for round_index in range(self.max_rounds):
             # The model must discover exact paths before being offered graph reads.
             visible = [self.tools[name] for name in sorted(self.tools)
@@ -2992,6 +3418,35 @@ class Agent:
             if not turn.calls:
                 if not turn.text.strip():
                     raise AgentError("Модель не вернула ни ответ, ни вызов инструмента.")
+                # A question about gases that needs a property answer is still a
+                # data question. Answering it from general knowledge on round one,
+                # without a single read, is the indirection failure the funds are
+                # meant to prevent.
+                if not successful_read and not loads_data and (
+                        needs_data_properties(question) or needs_data_content(question)):
+                    if not retried_without_data and round_index + 1 < self.max_rounds:
+                        retried_without_data = True
+                        self.request_completion(
+                            "Ответ дан без единого чтения IACPaaS, хотя вопрос требует данных. "
+                            "Прочитай подходящий ресурс и ответь по нему со ссылками. "
+                            "Если нужного свойства или записей в ресурсе нет, прямо скажи об этом "
+                            "и назови, что именно прочитано. Не отвечай из общих знаний и не "
+                            "описывай ресурс по его названию.")
+                        continue
+                    if not retried_ungrounded:
+                        retried_ungrounded = True
+                        self.request_completion(
+                            "Ответ не опирается на прочитанные данные IACPaaS. "
+                            "Либо прочитай ресурс и ответь по нему со ссылками, либо честно скажи, "
+                            "что в доступных ресурсах этого свойства нет, и укажи границы.")
+                        continue
+                    return self.finish(
+                        "Ответить по данным IACPaaS не удалось: модель не прочитала ни одной записи.\n\n"
+                        "Вопрос требует данных из ресурса, поэтому описывать его по названию или "
+                        "отвечать по общим сведениям агент не будет. Прочитайте ресурс отдельным "
+                        "запросом, например «Покажи все базы», «Какие классы под корнем Базы "
+                        "технологических газов» или «Какие марки есть у гелия».",
+                        turn_evidence)
                 if needs_live_data and not successful_read:
                     if not retried_without_data and round_index + 1 < self.max_rounds:
                         retried_without_data = True
@@ -3022,6 +3477,26 @@ class Agent:
                         retried_citations = True
                         self.request_completion(feedback)
                         continue
+                if successful_read:
+                    # The turn did read data, so the answer must either cite it or
+                    # state which data is missing. An uncited answer here is a
+                    # general-knowledge guess, however fluent it looks.
+                    ledger = turn_evidence if turn_evidence is not None else self.evidence
+                    audit = audit_answer(turn.text, ledger, self.evidence)
+                    if audit["status"] == "uncited":
+                        if not retried_ungrounded and round_index + 1 < self.max_rounds:
+                            retried_ungrounded = True
+                            self.request_completion(
+                                "Ответ не опирается ни на одну прочитанную запись: в нём нет ссылок [E...]. "
+                                "Либо переформулируй ответ строго по прочитанным данным и поставь ссылки "
+                                "на конкретные записи, либо прямо скажи, каких сведений в этих записях нет. "
+                                "Не отвечай из общих знаний о свойствах газов. Если свойство (плотность, "
+                                "цена, применение) в схеме ресурса отсутствует, так и напиши и укажи, "
+                                "что именно было прочитано.")
+                            continue
+                        return self.finish(self.ungrounded_fallback(ledger, "ответ модели не удалось "
+                                                                    "связать с прочитанными записями"),
+                                           turn_evidence)
                 return self.finish(turn.text, turn_evidence)
             if calls + len(turn.calls) > self.max_calls:
                 if not successful_read:
@@ -3052,6 +3527,7 @@ class Agent:
                     not needs_live_data or any(ref["source"] == "live_api" for ref in refs)
                 ):
                     successful_read = True
+                    loads_data = True
                 if needs_live_data and has_composition_evidence(refs):
                     composition_read = True
                 if call.name in {"search_inforesource", "search_fund_content"}:
