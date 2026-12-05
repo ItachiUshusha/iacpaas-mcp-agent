@@ -125,6 +125,29 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(deleted, [{"my": True, "recycle": True,
                                     "selected": [{"path": path, "title": "Тест", "nodeType": "folder"}]}])
 
+    def test_recycle_accepts_real_spaced_nested_path_from_fund_structure(self):
+        # /fund/structure returns "Загрузки / Имя" with spaces around the separator.
+        path = "Загрузки/Тест"
+        items = [{"path": "Загрузки / Тест", "title": "Тест", "nodeType": "folder", "id": "7"}]
+        deleted = []
+
+        def handler(request):
+            if request.url.path == "/login":
+                return httpx.Response(302, headers={"Location": "/", "Set-Cookie": "SESSION=test-session; Secure; Path=/"})
+            if request.url.path == "/fund/structure":
+                return httpx.Response(200, json={"success": True,
+                                                 "list": items if request.url.params["path"] == "Загрузки" else []})
+            deleted.append(json.loads(request.content))
+            return httpx.Response(200, json={"success": True})
+
+        with httpx.Client(transport=httpx.MockTransport(handler), base_url=api.BASE_URL) as client:
+            fund = api.FundSession(client)
+            fund.login("test-user", "test-password")
+            result = Service("live", {}, fund_session=fund).delete_folder(path, path)
+        self.assertEqual(result.operation, "moved_to_trash")
+        self.assertEqual(deleted[0]["selected"], [{"path": "Загрузки / Тест", "title": "Тест",
+                                                   "nodeType": "folder", "id": "7"}])
+
     def test_only_explicit_success_is_accepted_and_no_retry(self):
         for body in ({}, {"success": False}, {"success": True, "error": "private body"},
                      {"success": True, "platformUnavailable": True}, {"success": 1}):

@@ -23,6 +23,15 @@ def normalize(value):
     return " ".join(unicodedata.normalize("NFC", str(value)).casefold().split())
 
 
+def search_needle(query):
+    """Normalize a query the same way as node text, plus Russian decimal commas.
+
+    A user or model writes "марка 6,0", while the ontology stores "6.0"; without
+    this the words match but the number silently does not.
+    """
+    return re.sub(r"(?<=\d),\s*(?=\d)", ".", normalize(query))
+
+
 def label(node):
     for field in ("name", "value", "link"):
         value = node.get(field)
@@ -78,25 +87,94 @@ def search_export(resource, raw, query, depth, limit, source):
 
 
 def search_index(resource, rows, digest, query, depth, limit, source, child_limit=20):
-    needle = normalize(query)
+    needle = search_needle(query)
+
+    def text(node):
+        return [search_needle(node[key]) for key in SEARCH_FIELDS if node.get(key) is not None]
+
     matched = [pointer for pointer, (node, _) in rows.items()
-               if any(needle in normalize(node[key]) for key in SEARCH_FIELDS
-                      if node.get(key) is not None)]
+               if any(needle in value for value in text(node))]
+    warnings = list(WARNINGS)
+    if not matched and len(needle.split()) > 1:
+        # A literal substring query with spaces rarely occurs verbatim in node
+        # labels ("аргон марка 6.0" vs "Аргон газообразный ... марка 6.0").
+        # Fall back to requiring every word, and say so instead of returning 0.
+        words = [word for word in dict.fromkeys(needle.split()) if len(word) >= 3]
+        if words:
+            matched = [pointer for pointer, (node, _) in rows.items()
+                       if all(any(word in value for value in text(node)) for word in words)]
+        if matched:
+            warnings.append("Точная фраза не найдена; показаны узлы, где встречаются все слова запроса "
+                            "(без учёта порядка и расстояния между ними).")
+        else:
+            found = []
+            for word in words:
+                count = sum(1 for node, _ in rows.values()
+                            if any(word in value for value in text(node)))
+                if count:
+                    found.append(f"«{word}»: {count}")
+            if found:
+                warnings.append("Точная подстрока не найдена. По отдельным словам есть совпадения — "
+                                "повторите поиск одним словом или основой: " + ", ".join(found[:5]) + ".")
     return bounded(SearchReport(resource=resource, source=source, requested_depth=depth,
         export_sha256=digest, query=query, scanned_nodes=len(rows), total_matches=len(matched),
         matches_truncated=len(matched) > limit, matches=[evidence(rows, p, digest, child_limit) for p in matched[:limit]],
-        warnings=WARNINGS))
+        warnings=warnings))
+
+
+def digest_matches(expected_digest, actual_digest):
+    """Accept the full hash or an unambiguous prefix of at least 16 hex chars.
+
+    Weak local models tend to retype a long hex string and corrupt the tail.
+    A 16-char prefix (64 bits) still identifies the export for this session,
+    while the full value remains the canonical one.
+    """
+    if not isinstance(expected_digest, str):
+        return False
+    expected = expected_digest.strip().lower()
+    return 16 <= len(expected) <= 64 and actual_digest.startswith(expected)
+
+
+def export_changed(expected_digest, actual_digest, depth):
+    """Name the observable state; do not guess whether data or only parameters changed."""
+    marker = "Хэш экспорта не совпал с переданным export_sha256."
+    observed = (f" Фактический хэш: {actual_digest}, ожидался: {expected_digest}."
+                if isinstance(expected_digest, str) and expected_digest else
+                f" Фактический хэш: {actual_digest}.")
+    return Fault("EXPORT_CHANGED", marker + observed,
+                 f"Скопируйте export_sha256 целиком (64 hex-символа) или его первые 16 символов: "
+                 f"{actual_digest[:16]} — короткая форма тоже принимается. Не дописывайте хвост по памяти "
+                 f"и не сокращайте до 12 символов с многоточием. Проверьте глубину: сейчас передан depth={depth}, "
+                 f"а хэш должен быть получен от экспорта той же глубины. Если поля export_sha256 в результате нет, "
+                 "используйте search_inforesource или analyze_gas_composition и возьмите хэш оттуда. "
+                 "Если оба значения совпадают с результатом, повторите поиск: указатели могли устареть после изменения данных.")
+
+
+def subtree_size(rows, pointer, levels, cap=20_001):
+    """Count the requested subtree without materialising it, so the limit error can be specific."""
+    total, pending = 0, [(pointer, 0)]
+    while pending and total < cap:
+        current, level = pending.pop()
+        total += 1
+        if level < levels:
+            pending.extend((f"{current}/successors/{index}", level + 1)
+                           for index, _ in enumerate(rows[current][0].get("successors", [])))
+    return total
 
 
 def read_node_export(resource, raw, pointer, expected_digest, depth, levels, max_nodes, source):
     """Read a bounded subtree from a freshly verified export, without guessing API paths."""
     rows, digest = index_export(raw)
-    if digest != expected_digest:
-        raise Fault("EXPORT_CHANGED", "Экспорт изменился после поиска.",
-                    "Повторите поиск и используйте pointer и хеш из нового результата.")
+    if not digest_matches(expected_digest, digest):
+        raise export_changed(expected_digest, digest, depth)
     if pointer not in rows:
         raise Fault("INVALID_ARGUMENT", "Указатель не найден в подтверждённом экспорте.",
                     "Скопируйте pointer из search_inforesource или analyze_gas_composition без изменений.")
+    total = subtree_size(rows, pointer, levels)
+    if total > max_nodes:
+        raise Fault("RESULT_LIMIT", f"Поддерево содержит не менее {total} вершин при levels={levels}.",
+                    "Уменьшите levels или max_nodes; например, levels=1 читает только непосредственных потомков. "
+                    "Полный состав узла доступен через analyze_gas_composition.")
     selected = []
     truncated = False
 
@@ -114,16 +192,23 @@ def read_node_export(resource, raw, pointer, expected_digest, depth, levels, max
             visit(f"{current}/successors/{index}", level + 1)
 
     visit(pointer, 0)
+    warnings = [*WARNINGS,
+                f"Прочитано вершин: {len(selected)} при levels={levels} (0 — только выбранный узел). "
+                "Обрезанные потомки не показаны; это не значит, что у них нет полей или значений."]
+    if truncated:
+        warnings.append("Фрагмент обрезан по levels: у части показанных узлов есть непрочитанные потомки. "
+                        "Если нужны вложенные значения (например, доли компонентов), увеличьте levels "
+                        "или прочитайте нужный дочерний pointer отдельно. Не пишите «значения не заданы».")
     return bounded(ExportNodeReport(resource=resource, source=source, requested_depth=depth,
                                    export_sha256=digest, selected=selected[0], descendants=selected[1:],
                                    requested_levels=levels, truncated=truncated,
-                                   warnings=[*WARNINGS, "Потомки ограничены levels и глубиной исходного экспорта."]))
+                                   warnings=warnings))
 
 
 def compare_export(resource, raw, left, right, expected_digest, depth, source):
     rows, digest = index_export(raw)
-    if digest != expected_digest:
-        raise Fault("EXPORT_CHANGED", "Экспорт изменился после поиска.", "Повторите поиск и выберите указатели из нового экспорта.")
+    if not digest_matches(expected_digest, digest):
+        raise export_changed(expected_digest, digest, depth)
     if left not in rows or right not in rows or left == right:
         raise Fault("INVALID_ARGUMENT", "Нужны два различных узла из найденного экспорта.", "Используйте точные pointer и export_sha256 из search_inforesource.")
     def members(pointer):
@@ -153,8 +238,8 @@ def compare_export(resource, raw, left, right, expected_digest, depth, source):
 
 def rank_export(resource, raw, group_pointer, composition_path, percentage_path, basis, expected_digest, depth, limit):
     rows, digest = index_export(raw)
-    if digest != expected_digest:
-        raise Fault("EXPORT_CHANGED", "Экспорт изменился после поиска.", "Возьмите указатели из нового экспорта.")
+    if not digest_matches(expected_digest, digest):
+        raise export_changed(expected_digest, digest, depth)
     if group_pointer not in rows:
         raise Fault("INVALID_ARGUMENT", "Указатель на группу не найден.", "Используйте pointer из search_inforesource.")
 

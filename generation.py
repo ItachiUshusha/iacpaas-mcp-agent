@@ -8,10 +8,24 @@ from agent_core import AgentError, Call, READ_ONLY_TOOLS, Turn
 
 
 class ModelReplay:
-    """A bounded cache shared by dialogs in one run with fixed model settings."""
+    """A bounded cache shared by dialogs in one run with fixed model settings.
+
+    Only steps that can be justified from the history are cached. A tool-call step
+    is cacheable when every call is read-only. A text-only step is cacheable only
+    after tool results are already present, so a first-turn answer can never be
+    replayed into a different dialog without the reads that supported it.
+    """
 
     def __init__(self):
         self.steps = OrderedDict()
+
+    @staticmethod
+    def has_tool_result(history):
+        return any(
+            (isinstance(item, dict) and (item.get("role") == "tool"
+                                         or item.get("type") == "function_call_output"))
+            for item in history
+        )
 
     async def step(self, model, tools):
         context = json.dumps([model.history, tools], ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -25,7 +39,10 @@ class ModelReplay:
 
         before = len(model.history)
         turn = await model.step(tools)
-        if (turn.calls or turn.text.strip()) and all(call.name in READ_ONLY_TOOLS for call in turn.calls):
+        cacheable = bool(turn.calls) and all(call.name in READ_ONLY_TOOLS for call in turn.calls)
+        if not turn.calls and turn.text.strip() and self.has_tool_result(model.history):
+            cacheable = True
+        if cacheable:
             saved = json.dumps([asdict(turn), model.history[before:]], ensure_ascii=False).encode("utf-8")
             if len(saved) <= 256 * 1024:
                 self.steps[key] = saved

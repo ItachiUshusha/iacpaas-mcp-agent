@@ -39,6 +39,12 @@ class CompatibleTests(unittest.IsolatedAsyncioTestCase):
     async def test_truncated_response_and_unsafe_url_rejected(self):
         with self.assertRaises(AgentError):
             CompatibleModel(None, "m", "key", "", "http://example.com/v1")
+        # A private LAN model server is allowed over plain HTTP without a key.
+        model = CompatibleModel(None, "local", "", "rules", "http://192.168.0.216:1234/v1")
+        self.assertEqual(model.url, "http://192.168.0.216:1234/v1/chat/completions")
+        # Link-local (cloud metadata) must not pass as a local model server.
+        with self.assertRaises(AgentError):
+            CompatibleModel(None, "m", "key", "", "http://169.254.169.254/v1")
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200,
             json={"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "partial"}}]}))) as client:
             with self.assertRaises(AgentError):
@@ -207,3 +213,19 @@ class WebTests(unittest.TestCase):
             self.assertEqual(client.post("/api/chat", headers=headers, json={"question": "x"}).status_code, 503)
             self.assertEqual(client.post("/api/chat", headers={**headers, "Origin": "https://other.example"}, json={"question": "x"}).status_code, 403)
             self.assertEqual(client.post("/api/chat", headers=headers, json=[]).status_code, 400)
+
+    def test_private_lan_model_needs_no_key(self):
+        args = self.args()
+        args.base_url = "http://192.168.0.216:1234/v1"
+        args.model = "gpt-oss-20b"
+        app = create_app(args, child_environment(), "")
+        with TestClient(app) as client:
+            status = client.get("/api/status").json()
+            # Ready without a key: the LAN server is trusted like localhost.
+            self.assertTrue(status["model_configured"])
+        # A public host with the same empty key still needs a key.
+        args.base_url = "https://api.example.com/v1"
+        with TestClient(create_app(args, child_environment(), "")) as client:
+            token = client.get("/api/status").json()["token"]
+            response = client.post("/api/chat", headers={"X-Chat-Token": token}, json={"question": "x"})
+            self.assertEqual(response.status_code, 503)

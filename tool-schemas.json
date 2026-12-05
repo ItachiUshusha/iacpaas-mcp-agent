@@ -2,7 +2,7 @@
   {
     "name": "analyze_gas_composition",
     "title": null,
-    "description": "Read gas grades from База технологических газов. Use base=Ar, H, He, or the exact class name. For shared impurities pass compare_with for the second class. Returns the intersection of components with an upper limit found in at least one grade of each class, with evidence from both classes. Otherwise ranks grades by the lower bound of their main gas volume percentage and returns full recognized compositions. Keeps ≥ and ≤, never treats bounds as exact. Only the monogas classes are compared.",
+    "description": "Read gas grades from База технологических газов. Use base=Ar, H, He, or the exact class name. For shared impurities pass compare_with for the second class. Returns the intersection of components with an upper limit found in at least one grade of each class, with evidence from both classes. Otherwise ranks grades by the lower bound of their main gas volume percentage and returns full recognized compositions. base=* reverses the question: compare_with then lists impurity symbols (e.g. O or H,Ar) and the result lists only classes whose grades contain every one of them. With base=* and an empty compare_with the result is per-class grade totals only. Keeps ≥ and ≤, never treats bounds as exact. Only the monogas classes are compared. Always reads depth 10 because compositions are nested that deep, and reports requested_depth=10; that export_sha256 is valid for read_export_node at depth 10 only.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -354,7 +354,7 @@
   {
     "name": "compare_node_children",
     "title": null,
-    "description": "Compute common direct-child labels of two distinct lists selected from search_inforesource. For impurities, first find the actual impurity lists under each gas record, never compare the chemical elements themselves. Supply pointers and hash from the SAME export and depth. Changed exports, empty/unresolved lists fail explicitly. Output contains evidence for both sides of every match. This compares labels, not chemical synonyms; results cover only the returned lists.",
+    "description": "Compute common direct-child labels of two distinct lists selected from search_inforesource. For impurities, first find the actual impurity lists under each gas record, never compare the chemical elements themselves. Supply pointers and hash from the SAME export and depth. export_sha256 accepts the full 64-char value or an unambiguous prefix of at least 16 chars; copy it from the export field, do not retype the tail. Changed exports, empty/unresolved lists fail explicitly. Output contains evidence for both sides of every match. This compares labels, not chemical synonyms; results cover only the returned lists.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -374,7 +374,7 @@
           "type": "string"
         },
         "export_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{16,64}$",
           "title": "Export Sha256",
           "type": "string"
         },
@@ -700,6 +700,10 @@
               "title": "Requested Start",
               "type": "string"
             },
+            "export_sha256": {
+              "title": "Export Sha256",
+              "type": "string"
+            },
             "counts": {
               "$ref": "#/$defs/Counts"
             },
@@ -716,6 +720,7 @@
             "source",
             "requested_depth",
             "requested_start",
+            "export_sha256",
             "counts",
             "warnings"
           ],
@@ -1255,6 +1260,10 @@
               "title": "Requested Start",
               "type": "string"
             },
+            "export_sha256": {
+              "title": "Export Sha256",
+              "type": "string"
+            },
             "complete_graph": {
               "const": false,
               "default": false,
@@ -1280,6 +1289,7 @@
             "source",
             "requested_depth",
             "requested_start",
+            "export_sha256",
             "root",
             "counts",
             "warnings"
@@ -1660,6 +1670,10 @@
               "title": "Requested Start",
               "type": "string"
             },
+            "export_sha256": {
+              "title": "Export Sha256",
+              "type": "string"
+            },
             "complete_graph": {
               "const": false,
               "default": false,
@@ -1685,6 +1699,7 @@
             "source",
             "requested_depth",
             "requested_start",
+            "export_sha256",
             "root",
             "counts",
             "warnings"
@@ -2309,7 +2324,7 @@
           "type": "string"
         },
         "export_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{16,64}$",
           "title": "Export Sha256",
           "type": "string"
         },
@@ -2587,7 +2602,7 @@
   {
     "name": "read_export_node",
     "title": null,
-    "description": "Read a selected record and its descendants using pointer, export_sha256 and requested_depth from search_inforesource or analyze_gas_composition. No platform start path is needed. The same-depth export is read again; changed hashes fail with EXPORT_CHANGED. Root pointer is ''. levels limits descendant depth, max_nodes limits size; truncated means descendants were cut by levels. Does not resolve links.",
+    "description": "Read a selected record and its descendants using pointer, export_sha256 and requested_depth from search_inforesource or analyze_gas_composition. No platform start path is needed. The same-depth export is read again; a mismatched hash fails with EXPORT_CHANGED and reports the actual hash and the depth you passed, because the hash depends on depth and export parameters. export_sha256 accepts the full 64-char value or an unambiguous prefix of at least 16 chars; copy it from the export field, do not retype the tail. Root pointer is ''. levels limits descendant depth, max_nodes limits size; truncated means descendants were cut by levels. Start with levels=1 for a large branch. Does not resolve links.",
     "inputSchema": {
       "properties": {
         "path": {
@@ -2602,7 +2617,7 @@
           "type": "string"
         },
         "export_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
+          "pattern": "^[0-9a-f]{16,64}$",
           "title": "Export Sha256",
           "type": "string"
         },
@@ -2614,7 +2629,7 @@
           "type": "integer"
         },
         "levels": {
-          "default": 6,
+          "default": 2,
           "maximum": 6,
           "minimum": 0,
           "title": "Levels",
@@ -3193,7 +3208,7 @@
   {
     "name": "search_inforesource",
     "title": null,
-    "description": "Search inside a resource found in the catalog or My Fund. Query is a literal case-insensitive substring in name/value/meta/link/comment; try one term, formula or stem at a time. Returns fields, trails, pointers and evidence IDs. Depth 0..10; an empty result only applies to this export and term.",
+    "description": "Search inside a resource found in the catalog or My Fund. Query is a case-insensitive substring in name/value/meta/link/comment; try one term, formula or stem at a time. Decimal commas are treated as dots. If the exact phrase is not found, a multi-word query falls back to nodes containing every word in any order, and a warning says so. Returns fields, trails, pointers and evidence IDs. Depth 0..10; an empty result only applies to this export and term.",
     "inputSchema": {
       "properties": {
         "path": {

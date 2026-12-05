@@ -123,7 +123,7 @@ Stdio — протокольный канал для запуска клиент
 | `search_fund_content` | GET `/fund/structure`, затем universal-экспорт и поиск до 12 ресурсов за вызов |
 | `compare_node_children` | Universal-экспорт и пересечение меток непосредственных потомков двух узлов |
 | `rank_records_by_percentage` | Universal-экспорт и сортировка точных долей по подтверждённым путям в графе |
-| `analyze_gas_composition` | Universal-экспорт газовой базы. Составы и рейтинг моногазов, пересечение примесей с исходными вершинами. Сохраняет операторы ≥ и ≤. |
+| `analyze_gas_composition` | Universal-экспорт газовой базы. Составы и рейтинг моногазов, пересечение примесей с исходными вершинами, обратный поиск (`base=*` + `compare_with=O` или `H,Ar`). Сохраняет операторы ≥ и ≤. |
 | `create_folder` | POST `/api/storage-unit/folder/create`, только live |
 | `delete_folder` | GET `/fund/structure` для проверки объекта, затем POST `/fund/deleteItem` с `recycle=true` в веб-сессии |
 

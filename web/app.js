@@ -142,7 +142,9 @@ function grounding(el,audit){
     const provenance=document.createElement('p');
     const sourceLabel={live_api:'Живой API IACPaaS',saved_snapshot:'Сохранённый снимок IACPaaS'}[source.source]||source.source;
     provenance.textContent=source.resource.title+' · '+source.resource.path+' · '+
+      (source.resource.resource_id?'id '+source.resource.resource_id+' · ':'')+
       sourceLabel+' · Глубина '+source.requested_depth;
+    if(source.export_sha256)provenance.textContent+=' · Экспорт '+source.export_sha256.slice(0,12)+'…';
     if(source.revalidated)provenance.textContent+=' · Источник из истории подтверждён повторным чтением того же экспорта';
     const locator=document.createElement('p');locator.textContent='Указатель в данных: '+(source.pointer||'(корень)');
     const raw=document.createElement('pre');raw.textContent=JSON.stringify({fields:source.fields,children:source.children,children_truncated:source.children_truncated},null,2);

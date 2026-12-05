@@ -1,6 +1,7 @@
 """OpenAI Responses API and local Ollama tool calling. No provider secrets in traces."""
 from __future__ import annotations
 
+import ipaddress
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -13,6 +14,23 @@ from agent_core import AgentError, Call, Turn
 MAX_MODEL_BYTES = 2_000_000
 MAX_CONTEXT_BYTES = 1_000_000
 MODEL_DIAGNOSTIC_DIR = Path(__file__).resolve().parent / "data/model-api-errors"
+
+
+def is_local_model_host(hostname: str) -> bool:
+    """Loopback and RFC1918/ULA hosts are a private model server, not a public one.
+
+    This keeps plain HTTP acceptable for a LAN model such as LM Studio or Ollama
+    without relaxing the HTTPS requirement for public providers.
+    """
+    if hostname in (None, "", "localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    # Link-local (169.254.0.0/16) includes cloud metadata endpoints, so it is
+    # deliberately excluded even though it is technically a private range.
+    return address.is_loopback or (address.is_private and not address.is_link_local)
 
 
 async def save_model_failure(response, url, payload, headers):
@@ -191,8 +209,10 @@ class CompatibleModel:
         if generation:
             generation.validate("compatible", model, base_url)
         parsed = urlsplit(base_url)
-        if (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1"))) or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise AgentError("Адрес API должен быть HTTPS либо локальным HTTP, без пароля и параметров в URL.")
+        if ((parsed.scheme != "https" and not (parsed.scheme == "http" and is_local_model_host(parsed.hostname)))
+                or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            raise AgentError("Адрес API должен быть HTTPS либо локальным HTTP (127.0.0.1 или приватная сеть), "
+                             "без пароля и параметров в URL.")
         self.client, self.model, self.key = client, model, key
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.history = [{"role": "system", "content": instructions}]

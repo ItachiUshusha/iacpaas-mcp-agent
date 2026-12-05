@@ -107,19 +107,19 @@ def create_server(service: Service, port=8765) -> FastMCP:
         depth: Annotated[int, Field(ge=0, le=10, strict=True)] = 10,
         limit: Annotated[int, Field(ge=1, le=30, strict=True)] = 20,
     ) -> Annotated[CallToolResult, Result[SearchReport]]:
-        """Search inside a resource found in the catalog or My Fund. Query is a literal case-insensitive substring in name/value/meta/link/comment; try one term, formula or stem at a time. Returns fields, trails, pointers and evidence IDs. Depth 0..10; an empty result only applies to this export and term."""
+        """Search inside a resource found in the catalog or My Fund. Query is a case-insensitive substring in name/value/meta/link/comment; try one term, formula or stem at a time. Decimal commas are treated as dots. If the exact phrase is not found, a multi-word query falls back to nodes containing every word in any order, and a warning says so. Returns fields, trails, pointers and evidence IDs. Depth 0..10; an empty result only applies to this export and term."""
         return await asyncio.to_thread(respond, lambda: service.search(path, query, depth, limit))
 
     @server.tool(annotations=read)
     async def read_export_node(
         path: ResourcePath,
         pointer: Annotated[str, Field(max_length=2048, strict=True)],
-        export_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$", strict=True)],
+        export_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{16,64}$", strict=True)],
         depth: Annotated[int, Field(ge=0, le=10, strict=True)] = 10,
-        levels: Annotated[int, Field(ge=0, le=6, strict=True)] = 6,
+        levels: Annotated[int, Field(ge=0, le=6, strict=True)] = 2,
         max_nodes: NodeLimit = 200,
     ) -> Annotated[CallToolResult, Result[ExportNodeReport]]:
-        """Read a selected record and its descendants using pointer, export_sha256 and requested_depth from search_inforesource or analyze_gas_composition. No platform start path is needed. The same-depth export is read again; changed hashes fail with EXPORT_CHANGED. Root pointer is ''. levels limits descendant depth, max_nodes limits size; truncated means descendants were cut by levels. Does not resolve links."""
+        """Read a selected record and its descendants using pointer, export_sha256 and requested_depth from search_inforesource or analyze_gas_composition. No platform start path is needed. The same-depth export is read again; a mismatched hash fails with EXPORT_CHANGED and reports the actual hash and the depth you passed, because the hash depends on depth and export parameters. export_sha256 accepts the full 64-char value or an unambiguous prefix of at least 16 chars; copy it from the export field, do not retype the tail. Root pointer is ''. levels limits descendant depth, max_nodes limits size; truncated means descendants were cut by levels. Start with levels=1 for a large branch. Does not resolve links."""
         return await asyncio.to_thread(respond, lambda: service.read_export_node(
             path, pointer, export_sha256, depth, levels, max_nodes))
 
@@ -128,10 +128,10 @@ def create_server(service: Service, port=8765) -> FastMCP:
         path: ResourcePath,
         left_pointer: Annotated[str, Field(max_length=2048, strict=True)],
         right_pointer: Annotated[str, Field(max_length=2048, strict=True)],
-        export_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$", strict=True)],
+        export_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{16,64}$", strict=True)],
         depth: Annotated[int, Field(ge=0, le=10, strict=True)] = 10,
     ) -> Annotated[CallToolResult, Result[ComparisonReport]]:
-        """Compute common direct-child labels of two distinct lists selected from search_inforesource. For impurities, first find the actual impurity lists under each gas record, never compare the chemical elements themselves. Supply pointers and hash from the SAME export and depth. Changed exports, empty/unresolved lists fail explicitly. Output contains evidence for both sides of every match. This compares labels, not chemical synonyms; results cover only the returned lists."""
+        """Compute common direct-child labels of two distinct lists selected from search_inforesource. For impurities, first find the actual impurity lists under each gas record, never compare the chemical elements themselves. Supply pointers and hash from the SAME export and depth. export_sha256 accepts the full 64-char value or an unambiguous prefix of at least 16 chars; copy it from the export field, do not retype the tail. Changed exports, empty/unresolved lists fail explicitly. Output contains evidence for both sides of every match. This compares labels, not chemical synonyms; results cover only the returned lists."""
         return await asyncio.to_thread(respond, lambda: service.compare_children(path, left_pointer, right_pointer, export_sha256, depth))
 
     @server.tool(annotations=read)
@@ -141,7 +141,7 @@ def create_server(service: Service, port=8765) -> FastMCP:
         composition_path: Annotated[list[Annotated[str, Field(min_length=1, max_length=200)]], Field(min_length=1, max_length=8)],
         percentage_path: Annotated[list[Annotated[str, Field(min_length=1, max_length=200)]], Field(min_length=1, max_length=8)],
         percent_basis: Literal["volume", "mass", "mole"],
-        export_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$", strict=True)],
+        export_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{16,64}$", strict=True)],
         depth: Annotated[int, Field(ge=1, le=10, strict=True)] = 10,
         limit: Annotated[int, Field(ge=1, le=30, strict=True)] = 10,
     ) -> Annotated[CallToolResult, Result[RankingReport]]:
@@ -156,7 +156,7 @@ def create_server(service: Service, port=8765) -> FastMCP:
         compare_with: Annotated[str, Field(max_length=100, strict=True)] = "",
         limit: Annotated[int, Field(ge=1, le=30, strict=True)] = 10,
     ) -> Annotated[CallToolResult, Result[GasCompositionReport]]:
-        """Read gas grades from База технологических газов. Use base=Ar, H, He, or the exact class name. For shared impurities pass compare_with for the second class. Returns the intersection of components with an upper limit found in at least one grade of each class, with evidence from both classes. Otherwise ranks grades by the lower bound of their main gas volume percentage and returns full recognized compositions. Keeps ≥ and ≤, never treats bounds as exact. Only the monogas classes are compared."""
+        """Read gas grades from База технологических газов. Use base=Ar, H, He, or the exact class name. For shared impurities pass compare_with for the second class. Returns the intersection of components with an upper limit found in at least one grade of each class, with evidence from both classes. Otherwise ranks grades by the lower bound of their main gas volume percentage and returns full recognized compositions. base=* reverses the question: compare_with then lists impurity symbols (e.g. O or H,Ar) and the result lists only classes whose grades contain every one of them. With base=* and an empty compare_with the result is per-class grade totals only. Keeps ≥ and ≤, never treats bounds as exact. Only the monogas classes are compared. Always reads depth 10 because compositions are nested that deep, and reports requested_depth=10; that export_sha256 is valid for read_export_node at depth 10 only."""
         return await asyncio.to_thread(respond, lambda: service.gas_composition(path, base, compare_with, limit))
 
     return server

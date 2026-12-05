@@ -53,6 +53,39 @@ class RetrievalTests(unittest.TestCase):
                 read_node_export(RESOURCE, candidate, pointer, digest, 10, 6, 200, "live_api")
             self.assertEqual(error.exception.code, expected)
 
+    def test_mismatched_hash_reports_depth_and_both_digests(self):
+        raw = fixture()
+        _, digest = index_export(raw)
+        with self.assertRaises(Fault) as error:
+            read_node_export(RESOURCE, raw, LEFT, "0" * 64, 3, 6, 200, "live_api")
+        fault = error.exception
+        self.assertEqual(fault.code, "EXPORT_CHANGED")
+        self.assertIn("depth=3", fault.hint)
+        # The full hash is printed, so a model can copy it instead of inventing the tail.
+        self.assertIn(digest, fault.message)
+        self.assertIn("0" * 64, fault.message)
+
+    def test_subtree_limit_reports_actual_size(self):
+        raw = fixture()
+        _, digest = index_export(raw)
+        with self.assertRaises(Fault) as error:
+            read_node_export(RESOURCE, raw, "", digest, 10, 6, 2, "live_api")
+        self.assertEqual(error.exception.code, "RESULT_LIMIT")
+        self.assertIn("levels=6", error.exception.message)
+        self.assertIn("9", error.exception.message)
+
+    def test_digest_prefix_is_accepted_but_corrupt_tail_is_not(self):
+        raw = fixture()
+        _, digest = index_export(raw)
+        # 16-char prefix: the short form a weak model can copy reliably.
+        result = read_node_export(RESOURCE, raw, LEFT, digest[:16], 10, 1, 200, "live_api")
+        self.assertEqual(result.export_sha256, digest)
+        for bad in (digest[:12], digest[:15], digest[:40] + "f" * 24, "z" * 64):
+            with self.subTest(bad=bad), self.assertRaises(Fault) as error:
+                read_node_export(RESOURCE, raw, LEFT, bad, 10, 1, 200, "live_api")
+            self.assertEqual(error.exception.code, "EXPORT_CHANGED")
+            self.assertIn(digest, error.exception.message)
+
     def test_pointer_read_enforces_subtree_limits_and_does_not_follow_links(self):
         raw = fixture()
         raw["successors"][0]["successors"].append({"link": "Other$/record;"})
@@ -66,6 +99,16 @@ class RetrievalTests(unittest.TestCase):
         result = read_node_export(RESOURCE, raw, "/successors/0/successors/1", digest, 10, 6, 200, "live_api")
         self.assertEqual(result.selected.fields["link"], "Other$/record;")
         self.assertEqual(result.descendants, [])
+
+    def test_truncated_read_says_values_are_cut_not_missing(self):
+        raw = fixture()
+        _, digest = index_export(raw)
+        result = read_node_export(RESOURCE, raw, LEFT, digest, 10, 0, 200, "live_api")
+        self.assertTrue(result.truncated)
+        notes = " ".join(result.warnings)
+        self.assertIn("обрезан по levels", notes)
+        self.assertIn("levels=0", notes)
+        self.assertIn("Не пишите «значения не заданы»", notes)
 
     def test_service_pointer_read_uses_full_export_without_platform_start(self):
         raw = fixture()
@@ -109,6 +152,89 @@ class RetrievalTests(unittest.TestCase):
         sources = {e["evidence_id"] for e in collect_evidence(compared.model_dump())}
         self.assertNotEqual(match.left.evidence_id, match.right.evidence_id)
         self.assertTrue({match.left.evidence_id, match.right.evidence_id} <= sources)
+
+    def test_gas_database_scan_returns_totals_and_best_record(self):
+        def node(meta, *children, **fields):
+            return dict(meta=meta, successors=list(children), **fields)
+
+        def record(name, symbol, minimum):
+            return node("Газ", node("Химическое обозначение", value=symbol),
+                        node("Объемные доли компонентов",
+                             node("Компонент", node("Химический элемент",
+                                                    node("%", value="%"),
+                                                    node("Не менее", node("Числовое значение", value=minimum)),
+                                                    name=symbol), name="1")),
+                        name=name)
+
+        raw = fixture()
+        raw["successors"] = [
+            node("Класс газов", record("Аргон 6.0", "Ar", 99.9999), name="Газы на основе Аргона"),
+            node("Класс газов", record("Гелий 7.0", "He", 99.99999), name="Газы на основе Гелия"),
+            node("Класс газов", name="Газы на основе Метана"),
+        ]
+        # base=* with an empty compare_with: per-class totals plus the best record,
+        # so a purity maximum needs one export rather than one call per class.
+        report = analyze_gas_export(RESOURCE, raw, "*", "", 10)
+        self.assertEqual(len(report.groups), 3)
+        self.assertEqual([group.matched_records for group in report.groups], [1, 1, 0])
+        self.assertEqual(report.groups[0].records[0].record.trail[-1], "Аргон 6.0")
+        self.assertEqual(report.groups[1].records[0].shares[0].percent, "99.99999")
+        self.assertEqual(report.groups[2].records, [])
+        # The same call is deterministic.
+        self.assertEqual(report, analyze_gas_export(RESOURCE, raw, "*", "", 10))
+
+    def test_gas_database_scan_can_list_the_complement_of_an_impurity(self):
+        def node(meta, *children, **fields):
+            return dict(meta=meta, successors=list(children), **fields)
+
+        def record(name, symbol, impurity=None):
+            components = [node("Компонент", node("Химический элемент",
+                                                node("%", value="%"),
+                                                node("Не менее", node("Числовое значение", value=99.9)),
+                                                name=symbol), name="1")]
+            if impurity:
+                components.append(node("Компонент", node("Химический элемент",
+                                                        node("%", value="%"),
+                                                        node("Не более", node("Числовое значение", value=0.001)),
+                                                        name=impurity), name="2"))
+            return node("Газ", node("Химическое обозначение", value=symbol),
+                        node("Объемные доли компонентов", *components), name=name)
+
+        raw = fixture()
+        raw["successors"] = [
+            node("Класс газов", record("Аргон 6.0", "Ar", "O"), name="Газы на основе Аргона"),
+            node("Класс газов", record("Гелий 7.0", "He"), name="Газы на основе Гелия"),
+        ]
+        present = analyze_gas_export(RESOURCE, raw, "*", "O", 10)
+        self.assertEqual([group.group.trail[-1] for group in present.groups],
+                         ["Газы на основе Аргона"])
+        absent = analyze_gas_export(RESOURCE, raw, "*", "!O", 10)
+        self.assertEqual([(group.group.trail[-1], group.matched_records) for group in absent.groups],
+                         [("Газы на основе Аргона", 1), ("Газы на основе Гелия", 0)])
+
+    def test_gas_class_resolves_case_forms_and_symbols(self):
+        from gas_composition import detect_bases, plain_composition_question
+        raw = fixture()
+        record = {"meta": "Газ", "name": "Марка А", "successors": [
+            {"meta": "Химическое обозначение", "value": "He"},
+            {"meta": "Объемные доли компонентов", "successors": [
+                {"meta": "Компонент", "name": "1", "successors": [
+                    {"meta": "Химический элемент", "name": "He", "successors": [
+                        {"meta": "%", "value": "%"},
+                        {"meta": "Не менее", "successors": [{"meta": "Числовое значение", "value": 99.9}]}]}]}]}]}
+        raw["successors"] = [{"meta": "Класс газов", "name": "Газы на основе Гелия", "successors": [record]}]
+        for spelling in ("He", "Гелий", "гелия", "гелий"):
+            with self.subTest(spelling=spelling):
+                report = analyze_gas_export(RESOURCE, raw, spelling, "", 10)
+                self.assertEqual(report.groups[0].group.trail[-1], "Газы на основе Гелия")
+                self.assertEqual(report.groups[0].matched_records, 1)
+        self.assertEqual(detect_bases("Какие примеси у газов на основе водорода и аргона?"),
+                         ["водорода", "аргона"])
+        self.assertTrue(plain_composition_question("Какие примеси имеет аргон?", "аргона"))
+        self.assertTrue(plain_composition_question("Из чего состоит аргон?", "аргона"))
+        self.assertTrue(plain_composition_question("Что содержится в гелии?", "гелия"))
+        self.assertFalse(plain_composition_question("Какие примеси у аргона в марке 6.0?", "аргона"))
+        self.assertFalse(plain_composition_question("Сколько аргона в смеси?", "аргона"))
 
     def test_rank_live_percentages_numerically_and_attach_composition_evidence(self):
         raw = fixture()
@@ -196,6 +322,29 @@ class RetrievalTests(unittest.TestCase):
         with self.assertRaises(Fault):
             search_export(RESOURCE, fixture(), " ", 10, 20, "saved_snapshot")
 
+    def test_multiword_miss_points_to_words_that_do_match(self):
+        result = search_export(RESOURCE, fixture(), "Группа отсутствует", 10, 20, "saved_snapshot")
+        self.assertEqual(result.total_matches, 0)
+        self.assertTrue(any("«группа»" in warning for warning in result.warnings), result.warnings)
+        found = search_export(RESOURCE, fixture(), "Группа", 10, 20, "saved_snapshot")
+        self.assertFalse(any("Точная подстрока не найдена" in warning for warning in found.warnings))
+
+    def test_word_level_fallback_finds_reordered_phrase(self):
+        # "газы Тестовые" does not occur verbatim, but every word is present.
+        result = search_export(RESOURCE, fixture(), "газы Тестовые", 10, 20, "saved_snapshot")
+        self.assertEqual(result.total_matches, 1)
+        self.assertTrue(any("все слова запроса" in warning for warning in result.warnings), result.warnings)
+        # A word that is absent must still produce zero, not a weak guess.
+        missing = search_export(RESOURCE, fixture(), "Тестовые Отсутствует", 10, 20, "saved_snapshot")
+        self.assertEqual(missing.total_matches, 0)
+
+    def test_decimal_comma_query_matches_stored_dot(self):
+        raw = fixture()
+        raw["successors"][0]["successors"][0]["successors"].append({"id": 10, "name": "Марка 6.0"})
+        result = search_export(RESOURCE, raw, "марка 6,0", 10, 20, "saved_snapshot")
+        self.assertEqual(result.total_matches, 1)
+        self.assertEqual(result.matches[0].fields["id"], "10")
+
     def test_citation_checker_does_not_certify_missing_or_fabricated_evidence(self):
         records = collect_evidence(search_export(RESOURCE, fixture(), "примес", 10, 20, "saved_snapshot").model_dump())
         ledger = {r["evidence_id"]: r for r in records}
@@ -252,6 +401,19 @@ class RetrievalTests(unittest.TestCase):
         records = collect_evidence(graph)
         self.assertTrue(all(r["source"] == "live_api" and r["requested_depth"] == 2 for r in records))
         self.assertEqual(records, collect_evidence(graph))
+
+    def test_graph_evidence_uses_export_digest_and_retrieval_pointers(self):
+        raw = fixture()
+        _, digest = index_export(raw)
+        read = read_node_export(RESOURCE, raw, "", digest, 10, 6, 200, "live_api")
+        graph = {"resource": RESOURCE.model_dump(), "source": "live_api", "requested_depth": 10,
+                 "export_sha256": digest, "root": raw}
+        graph_records = {r["pointer"]: r for r in collect_evidence(graph)}
+        self.assertEqual(graph_records[""]["evidence_id"], read.selected.evidence_id)
+        self.assertEqual(graph_records[""]["export_sha256"], digest)
+        history = {graph_records[""]["evidence_id"]: graph_records[""]}
+        ledger = revalidate_evidence(history, {r["evidence_id"]: r for r in collect_evidence(read.model_dump())})
+        self.assertTrue(ledger[graph_records[""]["evidence_id"]]["revalidated"])
 
 
 class RetrievalTransportTests(unittest.IsolatedAsyncioTestCase):

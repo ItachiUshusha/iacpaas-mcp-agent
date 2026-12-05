@@ -361,7 +361,14 @@ class FundSession:
 
     def delete_folder(self, path):
         parent, _, name = path.rpartition("/")
-        matches = [item for item in self.list_items(parent) if item.get("path") in (path, "/" + path)]
+
+        def normalize(value):
+            return "/".join(part.strip() for part in str(value).removeprefix("/").split("/"))
+
+        # /fund/structure renders nested paths as "Загрузки / Имя" with spaces around
+        # the separator, so compare normalized paths rather than the raw strings.
+        matches = [item for item in self.list_items(parent)
+                   if isinstance(item.get("path"), str) and normalize(item["path"]) == path]
         if len(matches) != 1 or matches[0].get("nodeType") != "folder" or matches[0].get("title") != name:
             raise ClientError("По точному пути не найдена однозначная папка в «Моём Фонде».")
         folder = matches[0]

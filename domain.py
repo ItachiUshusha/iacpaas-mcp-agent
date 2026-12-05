@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from pathlib import Path
 from typing import Annotated, Generic, Literal, TypeVar
 
@@ -120,6 +121,7 @@ class Graph(Model):
     source: Literal["live_api", "saved_snapshot"]
     requested_depth: int
     requested_start: str
+    export_sha256: str
     complete_graph: Literal[False] = False
     root: Node
     counts: Counts
@@ -132,6 +134,7 @@ class CountReport(Model):
     source: Literal["live_api", "saved_snapshot"]
     requested_depth: int
     requested_start: str
+    export_sha256: str
     counts: Counts
     warnings: list[str]
 
@@ -477,8 +480,11 @@ class Service:
                 raise Fault("UPSTREAM_ERROR", str(exc), "Проверьте доступ к ресурсу, срок токена и ограничения запроса.") from None
         resource = self.match_export(resource, raw)
         root, counts = project_graph(raw, selection.max_nodes)
+        # Same canonicalization as retrieval.index_export, so graph evidence can be revalidated.
+        from retrieval import canonical
+        digest = hashlib.sha256(canonical(raw).encode("utf-8")).hexdigest()
         graph = Graph(resource=resource, source="live_api" if self.mode == "live" else "saved_snapshot",
-                      ontology=raw.get("ontology"),
+                      ontology=raw.get("ontology"), export_sha256=digest,
                       requested_depth=selection.depth, requested_start=selection.start, root=root, counts=counts,
                       warnings=["Экспорт ограничен глубиной; статистика относится только к полученному фрагменту.",
                                 "При start API также возвращает предков. Ссылки не разворачиваются и не считаются новыми уникальными вершинами."])
@@ -568,5 +574,7 @@ class Service:
         from gas_composition import analyze_gas_export
         if self.mode != "live":
             raise Fault("LIVE_REQUIRED", "Для состава газов нужен живой экспорт IACPaaS.", "Подключите live MCP.")
+        # Compositions live 10 levels deep in this ontology; a shallower export
+        # silently loses impurity lists, so the depth is fixed rather than guessed.
         resource, raw = self.search_raw(path, 10)
         return analyze_gas_export(resource, raw, base, compare_with, limit)

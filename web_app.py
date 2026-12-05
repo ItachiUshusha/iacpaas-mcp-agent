@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.applications import Starlette
@@ -17,7 +18,7 @@ import uvicorn
 
 from agent import connection, child_environment
 from agent_core import Agent, AgentError, Trace
-from providers import CompatibleModel, OllamaModel, OpenAIModel
+from providers import CompatibleModel, OllamaModel, OpenAIModel, is_local_model_host
 from generation import ModelReplay, add_generation_arguments, generation_from_args
 import iacpaas_client as api
 
@@ -75,7 +76,11 @@ def create_app(args, env, key, model_factory=None, connector=connection):
     token = secrets.token_urlsafe(32)
     credentials = [key, env.get("IACPAAS_TOKEN", ""), env.get("IACPAAS_API_KEY", "")]
     instructions = (BASE / "agent_instructions.md").read_text(encoding="utf-8")
-    ready = args.provider == "ollama" or bool(key)
+    # A private model server (LM Studio, Ollama) needs no API key.
+    local_model = args.provider == "ollama" or (
+        args.provider == "compatible"
+        and is_local_model_host(urlsplit(args.base_url).hostname))
+    ready = local_model or bool(key)
 
     @asynccontextmanager
     async def lifespan(app):

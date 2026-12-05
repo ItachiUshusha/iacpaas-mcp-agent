@@ -14,6 +14,24 @@ def collect_evidence(data):
     if "results" in data and "queries" in data:
         return [source for result in data["results"] for report in result["reports"]
                 for source in collect_evidence(report)]
+    if "resources" in data and "source" in data and "resource" not in data:
+        # A catalog or fund listing: each row is a real reference to a resource,
+        # so it deserves a citable id instead of an uncited answer.
+        source = data.get("source")
+        records = []
+        for index, row in enumerate(data.get("resources") or []):
+            if not isinstance(row, dict):
+                continue
+            identity = [source, row.get("path"), row.get("resource_id"), row.get("title")]
+            ref = "E" + hashlib.sha256(json.dumps(identity, ensure_ascii=False,
+                                                  sort_keys=True).encode()).hexdigest()[:20]
+            records.append({"evidence_id": ref, "pointer": f"/resources/{index}",
+                            "trail": [str(row.get("title") or "")],
+                            "fields": {key: row.get(key) for key in ("title", "path", "resource_id")},
+                            "children": [], "children_truncated": False, "source": source,
+                            "resource": {"title": row.get("title"), "path": row.get("path"),
+                                         "resource_id": row.get("resource_id")}})
+        return records
     if "resource" not in data or "source" not in data:
         return []
     common = {key: data.get(key) for key in ("resource", "source", "requested_depth", "export_sha256")}
@@ -55,22 +73,47 @@ def collect_evidence(data):
             add(component["left"])
             add(component["right"])
     if "root" in data:
-        digest = hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        def walk(node, pointer="/root", trail=()):
-            path = [*trail, label(node)]
-            ref = "E" + hashlib.sha256((digest + pointer).encode()).hexdigest()[:20]
-            children = node.get("successors", [])
-            add({"evidence_id": ref, "pointer": pointer, "trail": path, "fields": fields(node),
-                 "children": [fields(c) for c in children[:20]], "children_truncated": len(children)>20})
-            for i, child in enumerate(children):
-                walk(child, pointer + "/successors/" + str(i), path)
-        walk(data["root"])
+        # Use the real export digest from the service, so graph citations are
+        # revalidatable by the same rule as search results, and pointers follow
+        # the retrieval scheme ('' is the export root). Identical nodes then get
+        # identical evidence ids across graph reads and searches.
+        digest = data.get("export_sha256")
+        rows = _graph_rows(data["root"])
+        if not digest:
+            # Legacy payload without a digest: still deterministic, but not revalidatable.
+            digest = hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+        for pointer, (node, trail) in rows.items():
+            add(_graph_evidence(node, pointer, trail, digest))
     elif "counts" in data:
         counts = data["counts"]
-        ref = "E" + hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:20]
+        identity = [common, counts]
+        ref = "E" + hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:20]
         add({"evidence_id": ref, "pointer": "/counts", "trail": [data["resource"]["title"], "Статистика фрагмента"],
              "fields": counts, "children": [], "children_truncated": False})
     return records
+
+
+def _graph_rows(root):
+    """Index a projected graph the same way retrieval.index_export indexes an export."""
+    rows = {}
+
+    def visit(node, pointer="", trail=()):
+        if not isinstance(node, dict):
+            return
+        path = (*trail, label(node))
+        rows[pointer] = (node, path)
+        for index, child in enumerate(node.get("successors", [])):
+            visit(child, f"{pointer}/successors/{index}", path)
+
+    visit(root)
+    return rows
+
+
+def _graph_evidence(node, pointer, trail, digest):
+    children = node.get("successors", [])
+    ref = "E" + hashlib.sha256((digest + ":" + pointer).encode()).hexdigest()[:20]
+    return {"evidence_id": ref, "pointer": pointer, "trail": list(trail), "fields": fields(node),
+            "children": [fields(c) for c in children[:20]], "children_truncated": len(children) > 20}
 
 
 def revalidate_evidence(history, fresh):
@@ -84,9 +127,13 @@ def revalidate_evidence(history, fresh):
                 record.get("requested_depth"), digest)
 
     exports = {key for record in fresh.values() if (key := export_key(record)) is not None}
-    renewed = {ref: {**record, "revalidated": True} for ref, record in history.items()
-               if export_key(record) in exports}
-    return {**renewed, **fresh}
+    renewed = {ref: record for ref, record in history.items() if export_key(record) in exports}
+    # Fresh reads win, but a historical witness of the same export is still marked
+    # renewed so the audit can say it was confirmed again, not merely cited.
+    ledger = dict(fresh)
+    for ref, record in renewed.items():
+        ledger[ref] = {**fresh.get(ref, record), "revalidated": True}
+    return ledger
 
 
 def audit_answer(text, evidence, history=None):
