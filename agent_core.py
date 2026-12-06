@@ -16,6 +16,7 @@ from domain import Fault, validate_concept_start
 from retrieval import normalize
 from gas_composition import (component_display, component_symbol, detect_bases,
                             plain_composition_question, stem, token_base)
+from wire_composition import WIRE_DATABASE, exact_wire_grade, format_component, parse_wire_request
 
 READ_TOOLS = {"list_inforesources", "get_inforesource", "get_subgraph", "count_graph"}
 SEARCH_TOOLS = {"search_inforesource", "compare_node_children", "rank_records_by_percentage",
@@ -1712,6 +1713,8 @@ class Agent:
         data = result["data"]
         evidence = {item["evidence_id"]: item for item in collect_evidence(data)}
         matches = data["matches"]
+        if resource["title"] == WIRE_DATABASE and (entry := exact_wire_grade(data, needle)):
+            self.follow_up = ("wire_grade", (resource["path"], entry["trail"][-1]))
         if not matches:
             ref = next(iter(evidence), None)
             marker = f" [{ref}]" if ref else ""
@@ -1728,6 +1731,51 @@ class Agent:
         lines += ["", f"Прочитано узлов: {data['scanned_nodes']}, глубина {data['requested_depth']}.",
                   source_footer(resource, data)]
         return "\n".join(lines), evidence
+
+    async def answer_wire_component(self, grade, symbol, path):
+        async def run(name, arguments):
+            result = await self.execute(Call(name, name, arguments))
+            if result.get("ok"):
+                self.calls_in_turn += 1
+            self.trace.add("tool_call", name=name, arguments=arguments, result=result)
+            return result
+
+        if path is None:
+            listing = await run("list_inforesources", {"query": WIRE_DATABASE})
+            if not listing["ok"]:
+                return listing["error"]["message"], {}
+            resources = [row for row in listing["data"]["resources"] if row["title"] == WIRE_DATABASE]
+            if len(resources) != 1:
+                return f"В каталоге MCP нужен однозначный ресурс «{WIRE_DATABASE}».", {}
+            path = resources[0]["path"]
+        search = await run("search_inforesource", {"path": path, "query": grade, "depth": 10})
+        if not search["ok"]:
+            return search["error"]["message"], {}
+        data = search["data"]
+        evidence = {row["evidence_id"]: row for row in collect_evidence(data)}
+        entry = exact_wire_grade(data, grade)
+        if entry is None:
+            return f"В прочитанном фрагменте не удалось однозначно найти марку «{grade}».", evidence
+
+        grade = entry["trail"][-1]
+        self.follow_up = ("wire_grade", (path, grade))
+        if symbol is None:
+            return f"Выбрана проволока **{grade}** [{entry['evidence_id']}].", evidence
+        result = await run("read_export_node", {
+            "path": path, "pointer": entry["pointer"], "export_sha256": data["export_sha256"],
+            "depth": data["requested_depth"], "levels": 6, "max_nodes": 200,
+        })
+        if not result["ok"]:
+            return f"Не удалось прочитать состав марки «{grade}». {result['error']['message']}", evidence
+        report = result["data"]
+        evidence.update({row["evidence_id"]: row for row in collect_evidence(report)})
+        value = format_component(report, symbol)
+        if value is None:
+            return (f"В прочитанном составе марки **{grade}** не удалось подтвердить "
+                    f"содержание {symbol} [{entry['evidence_id']}].", evidence)
+        source = "живой API IACPaaS" if report["source"] == "live_api" else "локальный снимок IACPaaS"
+        return (f"В марке **{grade}** содержание **{symbol}** — {value}.\n\n"
+                f"Источник — «{WIRE_DATABASE}», {source}."), evidence
 
     async def find_catalog_rows(self, run, target, limit=20, tries=3):
         """Search the catalog for a title phrase, merging inflected variants.
@@ -3243,6 +3291,19 @@ class Agent:
         # A bare follow-up («Какие?») refers to the topic of the previous turn. A
         # full question starts a new topic, so a stale subject is never inherited.
         topic, self.follow_up = self.follow_up, None
+        wire = parse_wire_request(question)
+        if wire:
+            grade, symbol, contextual = wire
+            wire_topic = topic[1] if topic and topic[0] == "wire_grade" else None
+            if (grade or wire_topic) and {"list_inforesources", "search_inforesource", "read_export_node"} <= self.tools.keys():
+                path = None
+                if grade is None:
+                    path, grade = wire_topic
+                answer, evidence = await self.answer_wire_component(grade, symbol, path)
+                self.evidence.update(evidence)
+                return self.finish(answer, evidence, absence_checked=True)
+            if contextual and topic is None and not self.answer_reads:
+                return self.finish("Укажите точную марку или сначала найдите её в базе.", {})
         if "list_fund_resources" in self.tools and FUND_LIST_QUERY.fullmatch(question.strip()):
             answer = await self.list_current_fund()
             self.model.add_assistant(answer)
