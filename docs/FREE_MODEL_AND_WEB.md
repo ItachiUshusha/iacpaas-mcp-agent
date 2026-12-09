@@ -44,13 +44,15 @@
 
 ## Один MCP-сервер для веба и VS Code
 
+Основной сценарий с базой проволок и NVIDIA Nemotron описан в [инструкции запуска из README](../README.md#веб-чат-и-облачная-модель).
+
 В первом терминале запусти:
 
 ```powershell
-.\run.ps1 serve --transport http --mode live --login --fund-login
+.\run.ps1 serve --transport http --mode live --login
 ```
 
-Войди в IACPaaS и оставь терминал открытым. Для запуска на снимке используй `--mode snapshot` без флагов `--login` и `--fund-login`.
+Войди в IACPaaS и оставь терминал открытым. Флаг `--fund-login` нужен для чтения «Моего Фонда» и переноса папок в корзину. Для запуска на снимке используй `--mode snapshot` без флагов `--login` и `--fund-login`.
 
 Во втором терминале:
 
