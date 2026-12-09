@@ -46,6 +46,12 @@ Set-Location iacpaas-mcp-agent
 
 Установка создаёт `.venv` с зависимостями из `requirements-lock.txt`. Подходит обычный Python 3.12. Для установки пакетов нужен доступ к PyPI.
 
+Если Windows PowerShell сообщает, что запуск сценариев отключён, откройте отдельное окно командой ниже и повторите установку или запуск в нём. Параметр действует только в новом окне.
+
+```powershell
+powershell.exe -NoProfile -NoExit -ExecutionPolicy RemoteSigned
+```
+
 После установки выберите [веб-чат](#веб-чат-и-облачная-модель), [VS Code](docs/AGENT_SETUP.md#начать-с-vs-code) или [Python CLI](docs/AGENT_SETUP.md#отдельное-python-приложение).
 
 Команда `.\run.ps1 smoke` проверяет MCP через stdio и HTTP на сохранённом корне системы единиц. Её можно запустить сразу после установки, без учётной записи IACPaaS и ключа модели. Ожидаемый вывод:
