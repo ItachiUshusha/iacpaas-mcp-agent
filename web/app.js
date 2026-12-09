@@ -34,11 +34,19 @@ function editable(el,content,text){
     const again=document.createElement('button');again.type='button';again.textContent='Отправить изменённый';
     const cancel=document.createElement('button');cancel.type='button';cancel.className='outline';cancel.textContent='Отмена';
     bar.append(again,cancel);content.replaceChildren(box,bar);box.focus();box.setSelectionRange(box.value.length,box.value.length);
-    cancel.onclick=()=>content.replaceChildren(document.createTextNode(text));
-    again.onclick=()=>{
-      const value=box.value.trim();if(!value)return;
+    function closeEditor(){
+      content.textContent=text;
+      content.focus();
+    }
+    cancel.onclick=event=>{event.stopPropagation();closeEditor();};
+    box.addEventListener('keydown',event=>{
+      if(event.key==='Escape'){event.preventDefault();closeEditor();}
+    });
+    again.onclick=event=>{
+      event.stopPropagation();
+      const value=box.value.trim();if(busy||!value)return;
       // Close the editor before sending, so the resend cannot be clicked twice.
-      content.replaceChildren(document.createTextNode(value));again.disabled=true;
+      closeEditor();
       send(value);
     };
   });
@@ -64,12 +72,18 @@ function facts(el,items){
 function events(el,items){
   const calls=(items||[]).filter(e=>e.event==='tool_call');
   const steps=(items||[]).filter(e=>e.event==='model_turn'&&typeof e.replayed==='boolean');
-  if(!calls.length&&!steps.length)return;
+  const selection=(items||[]).find(e=>e.event==='wire_selection');
+  if(!calls.length&&!steps.length&&!selection)return;
   const log=document.createElement('section');log.className='tool-log';
   if(steps.length){
     const playback=document.createElement('p');playback.className='tool-heading';
     playback.textContent=`Воспроизведено шагов модели: ${steps.filter(e=>e.replayed).length} из ${steps.length}`;
     log.append(playback);
+  }
+  if(selection){
+    const chosen=document.createElement('p');chosen.className='tool-heading';
+    chosen.textContent='Модель выбрала марку '+selection.grade;
+    log.append(chosen);
   }
   if(calls.length){
     const failed=calls.filter(e=>!e.result?.ok).length;

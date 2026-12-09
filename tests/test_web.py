@@ -14,6 +14,7 @@ from domain import BASE, Service
 from server import create_server
 from providers import CompatibleModel
 from web_app import create_app
+from wire_composition import WIRE_DATABASE
 
 
 class CompatibleTests(unittest.IsolatedAsyncioTestCase):
@@ -55,6 +56,182 @@ class WebTests(unittest.TestCase):
     def args(self):
         return SimpleNamespace(provider="compatible", model="openrouter/free", base_url="https://openrouter.ai/api/v1",
                                mcp_url=None, transport="stdio", mode="snapshot")
+
+    def test_model_selects_wire_and_mcp_supplies_the_percentage(self):
+        def node(name, *children, **fields):
+            return {"name": name, "successors": list(children), **fields}
+
+        def grade(name, low, high):
+            bounds = node("Числовой интервал", *(
+                node(label, node("Значение", meta="Числовое значение", value=value))
+                for label, value in (("Нижняя граница", low), ("Верхняя граница", high))
+            ))
+            chromium = node("Cr", node("%", value="%"), bounds, meta="Химический элемент")
+            return node(name, node("Элементный состав", node("1", chromium)))
+
+        first = grade("Св-00ТЕСТ1", 18, 20)
+        second = grade("Св-00ТЕСТ2", 13, 15)
+        export = node(WIRE_DATABASE, node("Тестовый раздел", first, second), title=WIRE_DATABASE,
+                      code="4640093982686153198", id=1, type="КОРЕНЬ")
+
+        @asynccontextmanager
+        async def connector(args, env):
+            server = create_server(Service("live", {}, exporter=lambda *a, **kw: export))
+            async with create_connected_server_and_client_session(server) as session:
+                yield session
+
+        async def choose(client, url, payload, headers):
+            request = payload["messages"][-1]["content"]
+            if "Св-00ТЕСТ2" not in request:
+                self.assertIn("1. Св-00ТЕСТ1", request)
+                choice = "Св-00ТЕСТ1"
+            else:
+                self.assertIn("2. Св-00ТЕСТ2", request)
+                choice = "2"
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": choice}}]}
+
+        with patch("providers.post_json", side_effect=choose) as model:
+            with TestClient(create_app(self.args(), {}, "test-key", connector=connector)) as client:
+                headers = {"X-Chat-Token": client.get("/api/status").json()["token"]}
+                session_id = ""
+
+                def chat(question):
+                    response = client.post("/api/chat", headers=headers,
+                                           json={"session": session_id, "question": question})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return response.json()
+
+                selected = chat("Выбери любую проволоку и напиши содержание хрома в ней")
+                session_id = selected["session"]
+                self.assertIn("Св-00ТЕСТ2", selected["answer"])
+                self.assertIn("13–15%", selected["answer"])
+                self.assertEqual(selected["grounding"]["status"], "cited")
+                changed = chat("Выбери другую проволоку и напиши содержание хрома в ней")
+                self.assertIn("Св-00ТЕСТ1", changed["answer"])
+                self.assertIn("18–20%", changed["answer"])
+                self.assertIn("36–40%", chat("Умножь на 2")["answer"])
+        self.assertEqual(model.call_count, 2)
+
+    def test_wire_followup_switches_records_and_keeps_verification_after_compaction(self):
+        def node(name, *children, **fields):
+            return {"name": name, "successors": list(children), **fields}
+
+        def grade(name, maximum):
+            value = node("Значение", meta="Числовое значение", value=maximum)
+            chromium = node("Cr", node("%", value="%"), node("Не более", value), meta="Химический элемент")
+            return node(name, node("Элементный состав", node("1", chromium))), value
+
+        first, _ = grade("Св-00ТЕСТ1", 21)
+        second, second_maximum = grade("Св-00ТЕСТ2", 26)
+        export = node(WIRE_DATABASE, node("Тестовый раздел", first, second), title=WIRE_DATABASE,
+                      code="4640093982686153198", id=1, type="КОРЕНЬ")
+
+        @asynccontextmanager
+        async def connector(args, env):
+            server = create_server(Service("live", {}, exporter=lambda *a, **kw: export))
+            async with create_connected_server_and_client_session(server) as session:
+                yield session
+
+        with patch("providers.post_json", side_effect=AssertionError("Wire reads must run without a model")) as model:
+            with TestClient(create_app(self.args(), {}, "test-key", connector=connector)) as client:
+                headers = {"X-Chat-Token": client.get("/api/status").json()["token"]}
+                session_id = ""
+
+                def chat(**body):
+                    response = client.post("/api/chat", headers=headers, json={"session": session_id, **body})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return response.json()
+
+                session_id = chat(question="Выбери проволоку Св-00ТЕСТ1")["session"]
+                question = "Какое содержание хрома в выбранной марке?"
+                original = chat(question=question)
+                self.assertIn("Св-00ТЕСТ1", original["answer"])
+                self.assertIn("≤ 21%", original["answer"])
+                self.assertEqual(chat(question=question)["answer"], original["answer"])
+
+                chat(question="Выбери проволоку Св-00ТЕСТ2")
+                current = chat(question=question)
+                self.assertIn("Св-00ТЕСТ2", current["answer"])
+                self.assertIn("≤ 26%", current["answer"])
+                self.assertEqual(current["grounding"]["status"], "cited")
+                self.assertTrue(chat(action="compact")["compacted"])
+                self.assertEqual(chat(action="verify", answer_index=original["answer_index"])["status"], "unavailable")
+                self.assertEqual(chat(action="verify", answer_index=current["answer_index"])["status"], "verified")
+
+                second_maximum["value"] = 25
+                verified = chat(action="verify", answer_index=current["answer_index"])
+                self.assertEqual([row["status"] for row in verified["results"]], ["changed", "changed"])
+                fresh = chat(question=question)
+                self.assertIn("≤ 25%", fresh["answer"])
+                self.assertGreater(fresh["answer_index"], current["answer_index"])
+        model.assert_not_called()
+
+    def test_wire_calculation_reads_the_requested_element_and_keeps_its_grade(self):
+        def node(name, *children, **fields):
+            return {"name": name, "successors": list(children), **fields}
+
+        def component(symbol, *bounds):
+            return node(symbol, node("%", value="%"), *bounds, meta="Химический элемент")
+
+        def number(value):
+            return node("Значение", meta="Числовое значение", value=value)
+
+        chromium = component("Cr", node("Числовой интервал",
+                                       node("Нижняя граница", number(22)),
+                                       node("Верхняя граница", number(25))))
+        manganese = component("Mn", node("Не более", number(0.55)))
+        grade = node("Св-01Х23Н28М3Д3Т", node("Элементный состав", node("7", chromium), node("3", manganese)))
+        other = node("Св-08", node("Элементный состав", node("7", component("Cr", node("Не более", number(0.15))))))
+        export = node(WIRE_DATABASE, node("Проволоки стальные", grade, other), title=WIRE_DATABASE,
+                      code="4640093982686153198", id=1, type="КОРЕНЬ")
+
+        @asynccontextmanager
+        async def connector(args, env):
+            server = create_server(Service("live", {}, exporter=lambda *a, **kw: export))
+            async with create_connected_server_and_client_session(server) as session:
+                yield session
+
+        async def interpret(client, url, payload, headers):
+            self.assertEqual(len(payload["messages"]), 2)
+            self.assertEqual(payload["tools"], [])
+            self.assertIn("поделить", payload["messages"][-1]["content"])
+            # Extra claims from the model cannot change the grade or answer.
+            content = json.dumps({"operation": "divide", "factor": 2, "symbol": "Cr",
+                                  "grade": "Св-08", "result": 999})
+            return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}
+
+        with patch("providers.post_json", side_effect=interpret) as model:
+            with TestClient(create_app(self.args(), {}, "test-key", connector=connector)) as client:
+                headers = {"X-Chat-Token": client.get("/api/status").json()["token"]}
+                session_id = ""
+
+                def chat(question):
+                    response = client.post("/api/chat", headers=headers,
+                                           json={"session": session_id, "question": question})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return response.json()
+
+                first = chat("Какое содержание марганца в проволоке Св-01Х23Н28М3Д3Т?")
+                session_id = first["session"]
+                self.assertIn("≤ 0,275%", chat("Раздели содержание марганца на 2")["answer"])
+                typo = "содержание хрома нужно усножить нв 2"
+                scaled = chat(typo)
+                self.assertIn("Св-01Х23Н28М3Д3Т, Cr", scaled["answer"])
+                self.assertIn("22–25% × 2 → **44–50%**", scaled["answer"])
+                reads = [e["name"] for e in scaled["events"] if e["event"] == "tool_call"]
+                self.assertIn("read_export_node", reads)
+                sources = scaled["grounding"]["sources"]
+                self.assertEqual({row["fields"]["value"] for row in sources}, {22, 25})
+                self.assertTrue(all(row["trail"][2] == "Св-01Х23Н28М3Д3Т" for row in sources))
+                self.assertIn("88–100%", chat(typo)["answer"])
+                self.assertIn("22–25%", chat("Св-01Х23Н28М3Д3Т а есть ли в ней хром")["answer"])
+                phrased = chat("Значение хрома надо поделить на два, пожалуйста, покажи расчёт")
+                self.assertIn("Св-01Х23Н28М3Д3Т, Cr", phrased["answer"])
+                self.assertIn("22–25% ÷ 2 → **11–12,5%**", phrased["answer"])
+                self.assertIn("≤ 0,3%", chat("Умножь содержание хрома в Св-08 на 2")["answer"])
+                self.assertIn("≥ -0,6%", chat("Раздели на -0,5")["answer"])
+                self.assertIn("отличное от нуля", chat("Раздели на 0")["answer"])
+        model.assert_called_once()
 
     def test_reproducible_chat_replays_model_but_reads_current_mcp_data(self):
         root = json.loads((BASE / "fixtures/root.json").read_text(encoding="utf-8"))

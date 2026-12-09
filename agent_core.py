@@ -1,7 +1,7 @@
 """Small bounded function-calling runtime, independent of provider and MCP transport."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
@@ -16,7 +16,10 @@ from domain import Fault, validate_concept_start
 from retrieval import normalize
 from gas_composition import (component_display, component_symbol, detect_bases,
                             plain_composition_question, stem, token_base)
-from wire_composition import WIRE_DATABASE, exact_wire_grade, format_component, parse_wire_request
+from wire_composition import (WIRE_DATABASE, WireCalculation, cited_wire_measurement, exact_wire_grade,
+                              explicit_wire_elements, explicit_wire_grades, format_component, is_component,
+                              needs_wire_scale, parse_arithmetic, parse_wire_component_selection,
+                              parse_wire_request, read_component, wire_record)
 
 READ_TOOLS = {"list_inforesources", "get_inforesource", "get_subgraph", "count_graph"}
 SEARCH_TOOLS = {"search_inforesource", "compare_node_children", "rank_records_by_percentage",
@@ -844,6 +847,14 @@ OUTPUT_CHANGE = re.compile(
     r"первы|последн|только|кроме|без\s|кажд|"
     r"по\s+алфавиту|по\s+убыванию|по\s+возрастанию)"
 )
+ANSWER_TRANSFORM = re.compile(
+    r"(?i)^(?:(?:а теперь|теперь|ещ[её] раз)\s+)?(?:умножь|удвой|раздели|прибавь|отними|"
+    r"просуммируй|суммируй|пересчитай|сократи|переформулируй|переформатируй|подытожь|"
+    r"переведи|оформи|отсортируй|отфильтруй|продолжи|короче|кратче)\b"
+)
+EARLIER_ANSWER = re.compile(r"(?i)\b(?:перв(?:ый|ого)\s+(?:ответ|вопрос)\w*|\w+\s+(?:шага|шагов|сообщения|сообщений)\s+назад)\b")
+CHANGE_SELECTION = re.compile(r"(?i)\b(?:выбери|подбери|возьми)\s+друг(?:ую|ой|ое)\b")
+WIRE_CONTEXT = re.compile(r"(?i)\b(?:выбранн|найденн|текущ|эт)\w*\s+марк\w*\b")
 EXPLICIT_REPEAT = {"повтори", "повтори ещё раз", "ещё раз", "еще раз", "то же самое",
                    "ответь ещё раз", "ответь еще раз", "повтори ответ", "покажи ещё раз"}
 # Absence of impurities may only be claimed after a composition-grade read,
@@ -1027,7 +1038,8 @@ def should_replay_repeat(text):
     operation. Anything else becomes a new turn over the current state.
     """
     value = text.strip()
-    if MUTATION_COMMAND.search(value) or CONTINUATION.search(value) or OUTPUT_CHANGE.search(value):
+    if (MUTATION_COMMAND.search(value) or CONTINUATION.search(value) or OUTPUT_CHANGE.search(value)
+            or WIRE_CONTEXT.search(value) or CHANGE_SELECTION.search(value) or ANSWER_TRANSFORM.search(value)):
         return False
     if value.casefold() in EXPLICIT_REPEAT:
         return True
@@ -1363,15 +1375,19 @@ class Agent:
         self.attempted_writes = set()
         self.evidence = {}
         self.last_grounding = audit_answer('', {})
+        self.last_answer_text = ""
         self.calls_in_turn = 0
         self.structure_depth = None
         self.follow_up = None
+        self.wire_selection = None
+        self.wire_measurement = None
         # Every successful read of this turn, so «Проверить данные» can re-read
         # the same export and compare its digest instead of trusting memory.
         self.turn_reads = []
         # One snapshot per answered turn, so «Проверить данные» under an older
         # answer re-reads that answer's exports, not the latest turn's.
         self.answer_reads = []
+        self.answer_index_offset = 0
         self.last_answer_index = None
         self.compactions = []
 
@@ -1481,6 +1497,33 @@ class Agent:
                                     "depth": data.get("requested_depth"),
                                     "path": (data.get("resource") or {}).get("path")})
 
+    def verification_reads(self, sources):
+        reads = self.turn_reads.copy()
+        if "read_export_node" not in self.tools:
+            return reads
+        exports = {(read["path"], read["depth"], read["export_sha256"])
+                   for read in reads if read["kind"] == "export"}
+        for source in sources:
+            path = source["resource"].get("path")
+            depth = source.get("requested_depth")
+            digest = source.get("export_sha256")
+            if not (path and isinstance(depth, int) and digest):
+                continue
+            key = (path, depth, digest)
+            if key in exports:
+                continue
+            # A cited record can come from a previous turn. Re-read its export
+            # by digest, using the root for citations to search/count summaries.
+            pointer = source["pointer"]
+            if pointer in {"/matches", "/counts"}:
+                pointer = ""
+            arguments = {"path": path, "pointer": pointer, "export_sha256": digest,
+                         "depth": depth, "levels": 0, "max_nodes": 1}
+            reads.append({"name": "read_export_node", "arguments": arguments, "kind": "export",
+                          "export_sha256": digest, "depth": depth, "path": path})
+            exports.add(key)
+        return reads
+
     def record_answer(self, text):
         """Make sure the final text is in the model history for the next turn.
 
@@ -1542,10 +1585,23 @@ class Agent:
         # The next turn must see what was actually answered. Without this a
         # follow-up like «удвой список» has no list to work with.
         self.record_answer(text)
-        self.answer_reads.append({"question": self.user_request,
-                                  "reads": [dict(item) for item in self.turn_reads]})
-        self.last_answer_index = len(self.answer_reads)
         self.last_grounding = audit_answer(text, ledger, self.evidence)
+        self.last_answer_text = text
+        sources = self.last_grounding["sources"]
+        records = {record for source in sources if (record := wire_record(source))}
+        if len(records) == 1:
+            selection = records.pop()
+            if selection != self.wire_selection:
+                self.wire_selection, self.wire_measurement = selection, None
+            measurement = cited_wire_measurement(sources)
+            if measurement and not (ANSWER_TRANSFORM.search(self.user_request)
+                                    or needs_wire_scale(self.user_request)):
+                self.wire_measurement = measurement
+        elif records or any(source.get("export_sha256") for source in sources):
+            self.wire_selection = self.wire_measurement = None
+        self.answer_reads.append({"question": self.user_request,
+                                  "reads": self.verification_reads(sources)})
+        self.last_answer_index = self.answer_index_offset + len(self.answer_reads)
         self.trace.add("answer_grounding", **self.last_grounding)
         self.trace.add("assistant", text=text)
         return text
@@ -1571,7 +1627,7 @@ class Agent:
                 "или подходящий поиск по конкретным компонентам вопроса. "
                 f"Подтверждённые ссылки текущего вопроса: {available}.")
 
-    async def model_step(self, tools, **position):
+    async def model_step(self, tools, *, allow_replay=True, **position):
         definitions = []
         for tool in tools:
             if tool.get("name") in {"get_subgraph", "count_graph"}:
@@ -1587,7 +1643,7 @@ class Agent:
                 properties["path"] = {**properties["path"], "enum": sorted(self.known_paths)}
                 tool = {**tool, "inputSchema": {**schema, "properties": properties}}
             definitions.append(tool)
-        if self.replay is not None and not self.write_in_turn:
+        if self.replay is not None and allow_replay and not self.write_in_turn:
             turn, replayed = await self.replay.step(self.model, definitions)
             position["replayed"] = replayed
         else:
@@ -1595,6 +1651,109 @@ class Agent:
         self.write_in_turn |= any(call.name in WRITE_TOOLS for call in turn.calls)
         self.trace.add("model_turn", tool_calls=len(turn.calls), **position)
         return turn
+
+    async def transform_answer(self, question):
+        previous = self.last_answer_text
+        sources = {row["evidence_id"]: row for row in (self.last_grounding or {}).get("sources", [])}
+        if not previous:
+            return self.finish("Уточните, какой результат нужно преобразовать.", {})
+        self.model.history[-1]["content"] = (
+            f"{question}\n\nПримени команду к последнему ответу, приведённому ниже. "
+            "Это исходный текст для преобразования. Если в нём нет нужного значения, запроси уточнение. "
+            "При использовании данных IACPaaS сохраняй их ссылки из этого ответа.\n\n"
+            f"Последний ответ:\n{previous}"
+        )
+        for attempt in range(2):
+            turn = await self.model_step([], allow_replay=False, round=attempt + 1)
+            for call in turn.calls:
+                self.model.add_result(call, failure("READ_FINISHED", "Преобразуется ответ диалога.",
+                                                    "Примените команду к указанному ответу."))
+            if not turn.calls and turn.text.strip():
+                audit = audit_answer(turn.text, sources)
+                if not audit["invalid_citations"] and (not sources or audit["sources"]):
+                    return self.finish(turn.text, sources)
+            if attempt == 0:
+                self.request_completion("Используй только последний ответ и ссылки из него. "
+                                        "Старые результаты относятся к предыдущим шагам диалога.")
+        return self.finish("Уточните, какое значение или какую часть последнего ответа нужно преобразовать.", {})
+
+    async def interpret_wire_calculation(self, question):
+        """Ask the model for the operation only; grade and numeric data stay in the agent."""
+        history = self.model.history
+        previous = history.copy()
+        history[:] = [{
+            "role": "system",
+            "content": ('Разбери пользовательскую команду для одного значения или диапазона процентного состава. '
+                        'Учти опечатки. Не вычисляй результат. Верни только объект JSON '
+                        'с полями operation (multiply или divide), factor (число), symbol (символ элемента или null). '
+                        'Если операция, множитель или элемент неоднозначны либо запрошено несколько элементов, '
+                        'верни null. Для отрицаний и вопросов о возможности расчёта тоже верни null. '
+                        'Отсутствие названия элемента означает symbol=null.'),
+        }]
+        try:
+            self.model.add_user(question)
+            turn = await self.model_step([], allow_replay=False, stage="wire_calculation")
+        except AgentError:
+            return None
+        finally:
+            history[:] = previous
+        if turn.calls:
+            return None
+        text = re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", turn.text.strip())
+        try:
+            data = json.loads(text, parse_float=Decimal)
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("operation") not in ("multiply", "divide"):
+            return None
+        raw_factor = str(data.get("factor")).replace(",", ".")
+        if not re.fullmatch(r"[+-]?\d{1,8}(?:\.\d{1,8})?", raw_factor):
+            return None
+        symbol = data.get("symbol")
+        if symbol is not None and (not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z]{1,2}", symbol)):
+            return None
+        named = explicit_wire_elements(question)
+        if len(named) > 1 or (named and symbol is not None and symbol.title() not in named):
+            return None
+        symbol = next(iter(named), symbol.title() if symbol else None)
+        return WireCalculation(data["operation"], Decimal(raw_factor), symbol)
+
+    async def transform_wire_measurement(self, calculation):
+        if calculation.operation == "divide" and not calculation.factor:
+            return self.finish("Для деления укажите число, отличное от нуля.", {})
+        path, current_grade = self.wire_selection or (None, None)
+        grade = calculation.grade or current_grade
+        if grade is None:
+            return self.finish("Укажите, для какой марки проволоки нужно выполнить расчёт.", {})
+        same_grade = current_grade is not None and normalize(grade) == normalize(current_grade)
+        if same_grade:
+            grade = current_grade
+        value = self.wire_measurement if same_grade else None
+        if calculation.symbol and (value is None or value.symbol != calculation.symbol):
+            self.wire_measurement = None
+            if not {"list_inforesources", "search_inforesource", "read_export_node"} <= self.tools.keys():
+                return self.finish("Для расчёта нужно прочитать элементный состав через MCP.", {})
+            answer, evidence, value = await self.read_wire_component(grade, calculation.symbol, path if same_grade else None)
+            self.evidence.update(evidence)
+            if value is None:
+                return self.finish(answer, evidence, absence_checked=True)
+            value = replace(value, sources=tuple(evidence[row["evidence_id"]] for row in value.sources))
+            _, grade = wire_record(value.sources[0])
+        if value is None:
+            return self.finish(f"Для марки **{grade}** сначала запросите содержание нужного элемента, "
+                               "затем повторите расчёт.", {})
+        result = value.scale(calculation)
+        operator = "÷" if calculation.operation == "divide" else "×"
+        evidence = {row["evidence_id"]: row for row in value.sources}
+        references = " ".join(f"[{ref}]" for ref in evidence)
+        self.trace.add("wire_calculation", grade=grade, symbol=value.symbol, operation=calculation.operation,
+                       factor=str(calculation.factor))
+        answer = self.finish(f"**{grade}, {value.symbol}:** {value.display()} {operator} "
+                             f"{format(calculation.factor, 'f').replace('.', ',')} → **{result.display()}**.\n\n"
+                             f"Исходные значения из IACPaaS {references}. "
+                             "Итог — расчёт по данным записи.", evidence)
+        self.wire_measurement = result
+        return answer
 
     async def list_current_fund(self):
         async def read_fund(parent):
@@ -1732,50 +1891,128 @@ class Agent:
                   source_footer(resource, data)]
         return "\n".join(lines), evidence
 
-    async def answer_wire_component(self, grade, symbol, path):
-        async def run(name, arguments):
-            result = await self.execute(Call(name, name, arguments))
-            if result.get("ok"):
-                self.calls_in_turn += 1
-            self.trace.add("tool_call", name=name, arguments=arguments, result=result)
-            return result
+    async def run_wire_tool(self, name, arguments):
+        result = await self.execute(Call(name, name, arguments))
+        if result.get("ok"):
+            self.calls_in_turn += 1
+        self.trace.add("tool_call", name=name, arguments=arguments, result=result)
+        return result
 
+    async def wire_resource_path(self):
+        listing = await self.run_wire_tool("list_inforesources", {"query": WIRE_DATABASE})
+        if not listing["ok"]:
+            return None, listing["error"]["message"]
+        resources = [row for row in listing["data"]["resources"] if row["title"] == WIRE_DATABASE]
+        if len(resources) != 1:
+            return None, f"В каталоге MCP нужен однозначный ресурс «{WIRE_DATABASE}»."
+        return resources[0]["path"], None
+
+    async def read_wire_component(self, grade, symbol, path):
         if path is None:
-            listing = await run("list_inforesources", {"query": WIRE_DATABASE})
-            if not listing["ok"]:
-                return listing["error"]["message"], {}
-            resources = [row for row in listing["data"]["resources"] if row["title"] == WIRE_DATABASE]
-            if len(resources) != 1:
-                return f"В каталоге MCP нужен однозначный ресурс «{WIRE_DATABASE}».", {}
-            path = resources[0]["path"]
-        search = await run("search_inforesource", {"path": path, "query": grade, "depth": 10})
+            path, error = await self.wire_resource_path()
+            if error:
+                return error, {}, None
+        search = await self.run_wire_tool("search_inforesource", {"path": path, "query": grade, "depth": 10})
         if not search["ok"]:
-            return search["error"]["message"], {}
+            return search["error"]["message"], {}, None
         data = search["data"]
         evidence = {row["evidence_id"]: row for row in collect_evidence(data)}
         entry = exact_wire_grade(data, grade)
         if entry is None:
-            return f"В прочитанном фрагменте не удалось однозначно найти марку «{grade}».", evidence
+            return f"В прочитанном фрагменте не удалось однозначно найти марку «{grade}».", evidence, None
 
         grade = entry["trail"][-1]
         self.follow_up = ("wire_grade", (path, grade))
         if symbol is None:
-            return f"Выбрана проволока **{grade}** [{entry['evidence_id']}].", evidence
-        result = await run("read_export_node", {
+            return f"Выбрана проволока **{grade}** [{entry['evidence_id']}].", evidence, None
+        result = await self.run_wire_tool("read_export_node", {
             "path": path, "pointer": entry["pointer"], "export_sha256": data["export_sha256"],
             "depth": data["requested_depth"], "levels": 6, "max_nodes": 200,
         })
         if not result["ok"]:
-            return f"Не удалось прочитать состав марки «{grade}». {result['error']['message']}", evidence
+            return f"Не удалось прочитать состав марки «{grade}». {result['error']['message']}", evidence, None
         report = result["data"]
         evidence.update({row["evidence_id"]: row for row in collect_evidence(report)})
-        value = format_component(report, symbol)
+        value = read_component(report, symbol)
         if value is None:
             return (f"В прочитанном составе марки **{grade}** не удалось подтвердить "
-                    f"содержание {symbol} [{entry['evidence_id']}].", evidence)
+                    f"содержание {symbol} [{entry['evidence_id']}].", evidence, None)
         source = "живой API IACPaaS" if report["source"] == "live_api" else "локальный снимок IACPaaS"
-        return (f"В марке **{grade}** содержание **{symbol}** — {value}.\n\n"
-                f"Источник — «{WIRE_DATABASE}», {source}."), evidence
+        return (f"В марке **{grade}** содержание **{symbol}** — {format_component(value)}.\n\n"
+                f"Источник — «{WIRE_DATABASE}», {source}."), evidence, value
+
+    async def select_wire_component(self, symbol, other):
+        path, error = await self.wire_resource_path()
+        if error:
+            return error, {}
+        search = await self.run_wire_tool("search_inforesource", {
+            "path": path, "query": symbol, "depth": 10, "limit": 30,
+        })
+        if not search["ok"]:
+            return search["error"]["message"], {}
+        data = search["data"]
+        excluded = self.wire_selection if other else None
+        candidates = {}
+        seen = set()
+        for row in data["matches"]:
+            trail = row["trail"]
+            if len(trail) != 6 or trail[3] != "Элементный состав" or not is_component(row, symbol):
+                continue
+            record = (path, trail[2])
+            if record != excluded and record not in seen:
+                candidates[row["evidence_id"]] = row
+                seen.add(record)
+            if len(candidates) == 6:
+                break
+        if not candidates:
+            return f"В просмотренных совпадениях «{WIRE_DATABASE}» нет подходящей записи {symbol} в процентах.", {}
+
+        options = {str(index): row for index, row in enumerate(candidates.values(), 1)}
+        choices = "\n".join(f"{number}. {row['trail'][2]}" for number, row in options.items())
+        # Selection is a short model task. Keep transient instructions and options
+        # out of the conversation used for the next follow-up.
+        history = self.model.history
+        previous = history.copy()
+        instruction = {
+            "role": "system",
+            "content": "Выбери одну марку из списка. Ответь одним числом — номером выбранной строки.",
+        }
+        entry = None
+        try:
+            for attempt in range(2):
+                history[:] = [instruction]
+                self.model.add_user(f"Найденные марки проволоки с {symbol}:\n{choices}\n\nНомер одной марки из списка:")
+                turn = await self.model_step([], allow_replay=False, stage="wire_selection", attempt=attempt + 1)
+                if not turn.calls:
+                    choice = turn.text.strip().strip("`[]«»\"* .")
+                    entry = options.get(choice)
+                    if entry is None:
+                        entry = next((row for row in options.values()
+                                      if normalize(row["trail"][2]) == normalize(choice)), None)
+                    if entry is not None:
+                        break
+        finally:
+            history[:] = previous
+        if entry is None:
+            return "Модель не выбрала подтверждённую марку из найденных записей. Повторите запрос.", {}
+        grade = entry["trail"][2]
+        self.trace.add("wire_selection", evidence_id=entry["evidence_id"], grade=grade)
+        result = await self.run_wire_tool("read_export_node", {
+            "path": path, "pointer": entry["pointer"], "export_sha256": data["export_sha256"],
+            "depth": data["requested_depth"], "levels": 3, "max_nodes": 30,
+        })
+        if not result["ok"]:
+            return f"Не удалось прочитать состав марки «{grade}». {result['error']['message']}", {}
+        report = result["data"]
+        evidence = {row["evidence_id"]: row for row in collect_evidence(report)}
+        selected_ref = report["selected"]["evidence_id"]
+        self.follow_up = ("wire_grade", (path, grade))
+        value = read_component(report, symbol)
+        if value is None:
+            return (f"Выбрана марка **{grade}** [{selected_ref}]. "
+                    f"В прочитанном узле не удалось подтвердить числовое содержание {symbol}.", evidence)
+        return (f"В марке **{grade}** [{selected_ref}] содержание **{symbol}** — {format_component(value)}.\n\n"
+                f"{source_footer(report['resource'], report)}", evidence)
 
     async def find_catalog_rows(self, run, target, limit=20, tries=3):
         """Search the catalog for a title phrase, merging inflected variants.
@@ -3050,8 +3287,7 @@ class Agent:
                 break
         if not shown:
             lines.append("Чтения с подтверждаемым отпечатком экспорта в этом ходе не было.")
-        lines += ["", "Чтобы получить ответ, уточните свойство или раздел: агент отвечает "
-                      "только по данным IACPaaS, а не по общим сведениям о газах."]
+        lines += ["", "Уточните свойство или раздел, чтобы агент мог прочитать нужную запись IACPaaS."]
         self.trace.add("answer_guard", reason="ungrounded_after_read")
         return "\n".join(lines)
 
@@ -3103,12 +3339,12 @@ class Agent:
         read, not a judgement about the wording of the answer. answer_index
         selects the answer; without it the latest answered turn is used.
         """
-        if answer_index:
-            if not 1 <= answer_index <= len(self.answer_reads):
+        if answer_index is not None:
+            local_index = answer_index - self.answer_index_offset - 1
+            if not 0 <= local_index < len(self.answer_reads):
                 return {"status": "unavailable",
-                        "note": "Этот ответ уже не хранится в памяти диалога: "
-                                "проверить его можно только сразу после ответа."}
-            source = self.answer_reads[answer_index - 1]["reads"]
+                        "note": "Данные для проверки этого ответа не хранятся в памяти диалога."}
+            source = self.answer_reads[local_index]["reads"]
         else:
             source = self.answer_reads[-1]["reads"] if self.answer_reads else []
         reads = []
@@ -3121,8 +3357,7 @@ class Agent:
             reads.append(item)
         if not reads:
             return {"status": "unavailable",
-                    "note": "В прошлом ответе не было чтений с отпечатком экспорта: "
-                            "проверять нечего. Ссылки на каталог так не проверяются."}
+                    "note": "Для этого ответа проверять нечего: в нём нет источников для повторного чтения через MCP."}
         results, evidence = [], {}
         for index, item in enumerate(reads, start=1):
             call = Call(f"verify-{index}", item["name"], dict(item["arguments"]))
@@ -3134,8 +3369,9 @@ class Agent:
                 continue
             if not result.get("ok"):
                 error = result.get("error") or {}
+                changed = item["name"] == "read_export_node" and error.get("code") == "EXPORT_CHANGED"
                 results.append({"tool": item["name"], "path": item["path"],
-                                "status": "error",
+                                "status": "changed" if changed else "error",
                                 "detail": " ".join(filter(None, (error.get("message"), error.get("hint"))))})
                 continue
             data = result.get("data") or {}
@@ -3157,12 +3393,12 @@ class Agent:
                             "before": item["export_sha256"][:12],
                             "after": (digest or "")[:12]})
         status = ("changed" if any(row["status"] == "changed" for row in results)
-                  else "error" if all(row["status"] == "error" for row in results)
+                  else "error" if any(row["status"] == "error" for row in results)
                   else "verified")
         notes = {
             "verified": "Экспорт перечитан: отпечаток совпал, данные не менялись с момента ответа.",
             "changed": "Экспорт изменился после ответа: прежние выводы относились к старой версии данных.",
-            "error": "Повторное чтение не удалось. Это не подтверждение и не опровержение ответа.",
+            "error": "Не все источники удалось перечитать. Проверка данных не завершена.",
         }
         self.evidence.update(evidence)
         self.trace.add("data_verification", status=status, results=results)
@@ -3241,10 +3477,10 @@ class Agent:
         # A stored retry context points at the old history length; after a
         # compaction that offset would delete the wrong slice, so it is dropped.
         self.retry_context = None
-        # Verification indices refer to answers that may now be part of the
-        # summary. Keep only the answers that remained in the visible tail.
-        self.answer_reads = self.answer_reads[-len(kept):] if self.answer_reads else []
-        self.last_answer_index = len(self.answer_reads) or None
+        # Keep indices already sent to the browser stable when pruning old reads.
+        dropped_answers = max(0, len(self.answer_reads) - len(kept))
+        del self.answer_reads[:dropped_answers]
+        self.answer_index_offset += dropped_answers
         self.compactions.append({"dropped_turns": len(dropped), **self.context_stats()})
         self.trace.add("context_compacted", dropped_turns=len(dropped),
                        messages=len(history), characters=len(json.dumps(history, ensure_ascii=False, default=str)))
@@ -3288,27 +3524,46 @@ class Agent:
         self.turn_reads = []
         self.trace.add("user", text=question)
         self.model.add_user(question)
+        grades = explicit_wire_grades(question)
+        arithmetic = parse_arithmetic(question)
+        if (self.wire_selection or grades) and (arithmetic or needs_wire_scale(question)):
+            if len(grades) > 1 or EARLIER_ANSWER.search(question):
+                return self.finish("Уточните одну марку проволоки и элемент для расчёта.", {})
+            if arithmetic is None:
+                arithmetic = await self.interpret_wire_calculation(question)
+            if arithmetic is None:
+                return self.finish("Уточните операцию, элемент и число, например «Умножь содержание хрома на 2».", {})
+            if grades:
+                arithmetic = WireCalculation(arithmetic.operation, arithmetic.factor, arithmetic.symbol, grades[0])
+            return await self.transform_wire_measurement(arithmetic)
         # A bare follow-up («Какие?») refers to the topic of the previous turn. A
         # full question starts a new topic, so a stale subject is never inherited.
         topic, self.follow_up = self.follow_up, None
+        wire_selection = parse_wire_component_selection(question)
+        if wire_selection and {"list_inforesources", "search_inforesource", "read_export_node"} <= self.tools.keys():
+            answer, evidence = await self.select_wire_component(*wire_selection)
+            self.evidence.update(evidence)
+            return self.finish(answer, evidence, absence_checked=True)
         wire = parse_wire_request(question)
         if wire:
             grade, symbol, contextual = wire
-            wire_topic = topic[1] if topic and topic[0] == "wire_grade" else None
+            wire_topic = self.wire_selection or (topic[1] if topic and topic[0] == "wire_grade" else None)
             if (grade or wire_topic) and {"list_inforesources", "search_inforesource", "read_export_node"} <= self.tools.keys():
                 path = None
                 if grade is None:
                     path, grade = wire_topic
-                answer, evidence = await self.answer_wire_component(grade, symbol, path)
+                elif self.wire_selection and normalize(grade) != normalize(self.wire_selection[1]):
+                    self.wire_selection = None
+                self.wire_measurement = None
+                answer, evidence, _ = await self.read_wire_component(grade, symbol, path)
                 self.evidence.update(evidence)
                 return self.finish(answer, evidence, absence_checked=True)
             if contextual and topic is None and not self.answer_reads:
                 return self.finish("Укажите точную марку или сначала найдите её в базе.", {})
         if "list_fund_resources" in self.tools and FUND_LIST_QUERY.fullmatch(question.strip()):
             answer = await self.list_current_fund()
-            self.model.add_assistant(answer)
+            self.finish(answer, {})
             self.last_grounding = None
-            self.trace.add("assistant", text=answer)
             return answer
         if follow_up_question(question) and topic:
             kind, subject = topic
@@ -3455,6 +3710,20 @@ class Agent:
             answer, evidence = await self.filter_gas_grades(*component)
             self.evidence.update(evidence)
             return self.finish(answer, evidence)
+        transform = bool(ANSWER_TRANSFORM.search(question.strip()))
+        if transform and not EARLIER_ANSWER.search(question) and not re.search(r"(?i)\bв\s+баз[еи]\b", question):
+            return await self.transform_answer(question)
+        changing = CHANGE_SELECTION.search(question)
+        excluded_record = None
+        if self.wire_selection and (changing or WIRE_CONTEXT.search(question) or CONTINUATION.search(question)):
+            _, active_grade = self.wire_selection
+            context = (f"Выбрана марка {active_grade}. " +
+                       ("Выбери другую марку и приведи ссылку на её запись."
+                        if changing else "Отнеси уточнение к этой марке, если пользователь не указал другую."))
+            self.model.history[-1]["content"] = f"{question}\n\nКонтекст диалога: {context}"
+            if changing:
+                excluded_record = self.wire_selection
+                self.wire_selection = self.wire_measurement = None
         calls = 0
         successful_read = False
         composition_read = False
@@ -3464,7 +3733,8 @@ class Agent:
         # Any read that produced citations counts as grounding; a catalog listing
         # alone is a read, and is handled by the ungrounded guard above.
         loads_data = False
-        turn_evidence = {} if needs_live_data else None
+        turn_evidence = ({ref: row for ref, row in self.evidence.items() if wire_record(row) != excluded_record}
+                         if excluded_record else {} if needs_live_data else None)
         no_live_data = ("Для этого вопроса не получены записи составов из IACPaaS. "
                         "Проверьте журнал вызовов и доступ к ресурсу с составами.")
         retried_without_data = False
@@ -3475,7 +3745,9 @@ class Agent:
             # The model must discover exact paths before being offered graph reads.
             visible = [self.tools[name] for name in sorted(self.tools)
                        if self.known_paths or name in DISCOVERY_TOOLS | WRITE_TOOLS]
-            turn = await self.model_step(visible, round=round_index + 1)
+            turn = await self.model_step(visible, allow_replay=not (transform or changing or WIRE_CONTEXT.search(question)
+                                                                  or CONTINUATION.search(question)),
+                                         round=round_index + 1)
             if not turn.calls:
                 if not turn.text.strip():
                     raise AgentError("Модель не вернула ни ответ, ни вызов инструмента.")
@@ -3538,6 +3810,10 @@ class Agent:
                         retried_citations = True
                         self.request_completion(feedback)
                         continue
+                if excluded_record:
+                    audit = audit_answer(turn.text, turn_evidence)
+                    if audit["invalid_citations"] or not any(wire_record(row) for row in audit["sources"]):
+                        return self.finish("Уточните, какую другую марку выбрать, или задайте критерий поиска.", {})
                 if successful_read:
                     # The turn did read data, so the answer must either cite it or
                     # state which data is missing. An uncited answer here is a
@@ -3584,6 +3860,9 @@ class Agent:
                 if turn_evidence is not None:
                     fresh = {r["evidence_id"]: r for r in refs if r["source"] == "live_api"}
                     turn_evidence.update(revalidate_evidence(self.evidence, fresh))
+                    if excluded_record:
+                        turn_evidence = {ref: row for ref, row in turn_evidence.items()
+                                         if wire_record(row) != excluded_record}
                 if refs and call.name in READ_TOOLS | SEARCH_TOOLS and (
                     not needs_live_data or any(ref["source"] == "live_api" for ref in refs)
                 ):

@@ -8,12 +8,25 @@ import httpx
 
 from agent_core import AgentError
 from generation import Generation, ModelReplay
-from providers import CompatibleModel, OllamaModel
+from providers import CompatibleModel, OllamaModel, post_json
 from domain import BASE, Service, Selection
 from server import respond
 
 
 class GenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_openrouter_daily_limit_has_clear_error_and_no_retry(self):
+        requests = []
+
+        def reject(request):
+            requests.append(request)
+            return httpx.Response(429, json={"error": {"message": "Rate limit exceeded: free-models-per-day."}})
+
+        with tempfile.TemporaryDirectory(dir=BASE) as tmp, patch("providers.MODEL_DIAGNOSTIC_DIR", Path(tmp)):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+                with self.assertRaisesRegex(AgentError, "дневной лимит бесплатных моделей OpenRouter"):
+                    await post_json(client, "https://openrouter.ai/api/v1/chat/completions", {})
+        self.assertEqual(len(requests), 1)
+
     async def test_output_cap_and_local_http_failure_diagnostic(self):
         def reject(request):
             body = json.loads(request.content)

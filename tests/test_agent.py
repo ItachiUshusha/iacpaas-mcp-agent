@@ -1182,15 +1182,71 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         model = OperationalModel([
             Turn(text="Список: Ar, O, N."),
             Turn(text="Список удвоен: Ar, O, N, Ar, O, N."),
+            Turn(text="Список удвоен ещё раз: 12 элементов."),
         ])
         agent = Agent(None, model, self.trace, replay=ModelReplay())
+        await agent.answer("Покажи список для упражнения")
         first = await agent.answer("удвой количество элементов")
         second = await agent.answer("удвой количество элементов")
         self.assertNotEqual(first, second)
-        # The second turn must see the first answer, not a rolled-back history.
+        # Each operation must see its own latest answer.
         self.assertIn("Список: Ar, O, N.", seen[1])
+        self.assertIn(first, seen[2])
         decisions = read_events(self.trace, "repeat_decision")
-        self.assertEqual([e["replay"] for e in decisions], [False, False])
+        self.assertEqual([e["replay"] for e in decisions], [False, False, False])
+
+    async def test_wire_changes_drop_old_measurement_and_repeated_arithmetic_uses_current_result(self):
+        from wire_composition import WIRE_DATABASE
+
+        def sources(grade, prefix, limits):
+            resource = {"title": WIRE_DATABASE, "path": "Загрузки/" + WIRE_DATABASE}
+            trail = [WIRE_DATABASE, "Стальные", grade, "Элементный состав", "7", "Cr"]
+            base = {"resource": resource, "export_sha256": "a" * 64, "requested_depth": 10,
+                    "source": "live_api"}
+            bounds = {f"E{prefix}{index}": {**base, "evidence_id": f"E{prefix}{index}",
+                      "trail": [*trail, "Числовой интервал", boundary, str(value)],
+                      "fields": {"meta": "Числовое значение", "value": value}}
+                      for index, (boundary, value) in enumerate(zip(("Нижняя граница", "Верхняя граница"), limits))}
+            return {**bounds, f"E{prefix}record": {**base, "evidence_id": f"E{prefix}record", "trail": trail}}
+
+        model = ScriptedModel([
+            Turn(text="Первая марка, 18–20% [Eold0] [Eold1]."),
+            Turn(text="Понял."),
+            Turn(text="Другая марка [Eoldrecord]."),
+            Turn(text="Другая марка [Enewrecord]."),
+            Turn(text="Вторая марка, 13–15% [Enew0] [Enew1]."),
+        ])
+        agent = Agent(None, model, self.trace)
+        agent.evidence.update(sources("Св-01Х19Н9", "old", (18, 20)))
+        agent.evidence.update(sources("Св-06Х14", "new", (13, 15)))
+        await agent.answer("Выбери проволоку с хромом и скажи его содержание")
+        await agent.answer("Хорошо, понятно")
+        question = "Умножь на 2"
+        self.assertIn("36–40%", await agent.answer(question))
+        self.assertIn("72–80%", await agent.answer(question))
+        self.assertIn("Enewrecord", await agent.answer("Выбери другую проволоку"))
+        missing = await agent.answer(question)
+        self.assertIn("Св-06Х14", missing)
+        self.assertIn("сначала запросите", missing)
+        await agent.answer("Какой диапазон содержания указан у второй проволоки?")
+        multiplied = await agent.answer("Умножь содержание хрома на 2")
+        self.assertIn("26–30%", multiplied)
+        self.assertEqual({row["evidence_id"] for row in agent.last_grounding["sources"]},
+                         {"Enew0", "Enew1"})
+
+    async def test_followup_transformation_cannot_reuse_sources_from_an_earlier_answer(self):
+        model = ScriptedModel([Turn(text="Старое [Eold]."), Turn(text="Текущее [Enew]."),
+                               Turn(text="Старое [Eold]."), Turn(text="Текущее кратко [Enew].")])
+        agent = Agent(None, model, self.trace)
+        for ref in ("Eold", "Enew"):
+            result = live_search(reference=ref)["data"]
+            agent.evidence[ref] = collect_evidence(result)[0]
+        await agent.answer("Ответ 1")
+        await agent.answer("Ответ 2")
+        answer = await agent.answer("Сократи")
+        self.assertIn("Текущее кратко", answer)
+        self.assertEqual([row["evidence_id"] for row in agent.last_grounding["sources"]], ["Enew"])
+        self.assertIn("Последний ответ:\nТекущее [Enew]", model.history[-3]["content"])
 
     async def test_repeat_of_a_question_that_read_data_still_replays(self):
         from generation import ModelReplay
@@ -1301,9 +1357,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Вопрос 0", model.history[1]["content"])
         self.assertIn("не подтверждённые данные", model.history[1]["content"])
         self.assertGreater(before["characters"], 0)
-        # Verification indices follow the answers that stayed in the tail.
+        # Browser buttons keep their original indices after compaction.
         self.assertEqual([row["question"] for row in agent.answer_reads], ["Q4", "Q5"])
-        self.assertEqual(agent.last_answer_index, 2)
+        self.assertEqual(agent.last_answer_index, 6)
         # Nothing left to drop: the second call is a no-op.
         self.assertFalse(agent.compact_history(keep_turns=2)["compacted"])
 
@@ -1326,6 +1382,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         # Verification uses a snapshot and never re-verifies its own reads.
         self.assertEqual(agent.turn_reads, agent.answer_reads[0]["reads"])
 
+        failed = {"ok": False, "error": {"message": "Источник недоступен"}}
+        with patch.object(agent, "execute", side_effect=[same, failed]):
+            result = await agent.verify_data(1)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual([row["status"] for row in result["results"]], ["verified", "error"])
+
         agent.answer_reads.append({"question": "Q2", "reads": [
             {"name": "get_subgraph", "arguments": {"path": "P", "depth": 1},
              "kind": "export", "export_sha256": "a" * 64, "depth": 1, "path": "P"}]})
@@ -1345,7 +1407,25 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         # An answer that is no longer stored cannot be checked by index.
         result = await agent.verify_data(3)
         self.assertEqual(result["status"], "unavailable")
-        self.assertIn("не хранится", result["note"])
+
+    async def test_verify_followup_rechecks_its_cited_export_from_history(self):
+        model = ScriptedModel([Turn(text="Другая марка [Enew].")])
+        agent = Agent(None, model, self.trace)
+        agent.tools = {"read_export_node": {}}
+        earlier = live_search(digest="a" * 64)["data"]
+        agent.evidence = {row["evidence_id"]: row for row in collect_evidence(earlier)}
+
+        await agent.answer("Выбери другую")
+        self.assertEqual(agent.turn_reads, [])
+        index = agent.last_answer_index
+        fresh = {"ok": True, "data": {"export_sha256": "a" * 64}}
+        with patch.object(agent, "execute", return_value=fresh) as execute:
+            result = await agent.verify_data(index)
+        self.assertEqual(result["status"], "verified")
+        call = execute.await_args.args[0]
+        self.assertEqual(call.name, "read_export_node")
+        self.assertEqual(call.arguments, {"path": "Загрузки/База газов", "pointer": "/successors/0",
+                                         "export_sha256": "a" * 64, "depth": 10, "levels": 0, "max_nodes": 1})
 
     async def test_verify_reads_the_exports_of_the_chosen_answer(self):
         model = ScriptedModel([

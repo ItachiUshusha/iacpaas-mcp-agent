@@ -35,6 +35,7 @@ def is_local_model_host(hostname: str) -> bool:
 
 async def save_model_failure(response, url, payload, headers):
     """Keep a small provider diagnostic locally, without prompts or auth headers."""
+    hint = ""
     try:
         raw = bytearray()
         truncated = False
@@ -66,7 +67,11 @@ async def save_model_failure(response, url, payload, headers):
                 if isinstance(data.get(key), (str, int)):
                     details.setdefault(key, data[key])
         if isinstance(metadata, dict):
-            details.update({k: metadata[k] for k in ("provider_name", "raw") if isinstance(metadata.get(k), str)})
+            details.update({k: metadata[k] for k in ("provider_name", "raw", "limit_source") if isinstance(metadata.get(k), str)})
+        if (urlsplit(url).hostname == "openrouter.ai" and response.status_code == 429
+                and ("free-models-per-day" in str(details.get("message", ""))
+                     or details.get("limit_source") == "openrouter_free_tier_per_day")):
+            hint = " Исчерпан дневной лимит бесплатных моделей OpenRouter. Повторите после сброса лимита."
         secrets = [v for v in (headers or {}).values() if isinstance(v, str) and v]
         secrets += [v[7:] for v in secrets if v.startswith("Bearer ") and len(v) > 7]
         def clean(value):
@@ -84,7 +89,7 @@ async def save_model_failure(response, url, payload, headers):
                       "captured_bytes": len(raw),
                       "truncated": truncated,
                       "headers": {name: clean(response.headers[name]) for name in
-                                  ("content-type", "server", "cf-ray", "x-request-id", "retry-after")
+                                  ("content-type", "server", "cf-ray", "x-request-id", "retry-after", "x-ratelimit-reset")
                                   if name in response.headers},
                   },
                   "error": {k: clean(v) for k, v in details.items()}}
@@ -92,9 +97,9 @@ async def save_model_failure(response, url, payload, headers):
         file = MODEL_DIAGNOSTIC_DIR / ("model-error-" + uuid4().hex + ".json")
         with file.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, ensure_ascii=False, indent=2)
-        return f" Локальная диагностика: {file.name}"
+        return f"{hint} Локальная диагностика: {file.name}"
     except (OSError, httpx.HTTPError):
-        return ""
+        return hint
 
 
 async def post_json(client, url, payload, headers=None):
@@ -242,6 +247,8 @@ class CompatibleModel:
         if is_openrouter:
             # Require tool support; never let automatic routing use a paid fallback.
             payload["provider"] = {"require_parameters": True, "max_price": {"prompt": 0, "completion": 0}}
+            if not definitions and self.model in {"nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3.5-lightning"}:
+                payload["reasoning"] = {"effort": "none"}
             if self.generation and self.generation.deterministic:
                 payload["provider"].update(only=[self.generation.model_provider], allow_fallbacks=False)
         result = await post_json(self.client, self.url, payload,
